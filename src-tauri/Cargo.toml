@@ -1,0 +1,57 @@
+[package]
+name = "editor-pregacoes"
+version = "0.1.0"
+description = "Edição das pregações: corte, vinhetas e envio ao YouTube"
+edition = "2024"
+rust-version = "1.94.1"
+
+[lib]
+name = "editor_pregacoes_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anthropic = { version = "0.3", features = ["schemars"] }
+base64 = "0.22"
+chrono = "0.4"
+keyring = "4"
+rand = "0.9"
+reqwest = { version = "0.13", features = ["form", "json"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+anthropic = { version = "0.3", features = ["test-util"] }
+tempfile = "3"
+
+# O computador da igreja tem pouco espaço: sem símbolos de depuração das dependências.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
