@@ -5,13 +5,20 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use chrono::NaiveDateTime;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, types::FromSql};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::erro::{Erro, Resultado};
+use crate::{
+    erro::{Erro, Resultado},
+    nomes,
+};
 
 pub struct Banco(Mutex<Connection>);
+
+/// As duas cores do degradê da thumbnail, da esquerda para a direita: `#rrggbb`.
+pub type Cores = [String; 2];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -26,7 +33,8 @@ pub struct Config {
     /// `None` usa o prompt padrão, que pode melhorar em versões novas do app.
     pub prompt_cortes: Option<String>,
     pub prompt_titulo: Option<String>,
-    pub descricao_padrao: String,
+    /// Fundo da thumbnail de quem não tem cores próprias.
+    pub cores_visitantes: Cores,
     /// Nome do canal conectado, só para mostrar na tela.
     pub canal: Option<String>,
 }
@@ -42,7 +50,7 @@ impl Default for Config {
             modelo_ia: "claude-opus-5-5".into(),
             prompt_cortes: None,
             prompt_titulo: None,
-            descricao_padrao: String::new(),
+            cores_visitantes: ["#f7ab9a", "#fba073"].map(String::from),
             canal: None,
         }
     }
@@ -71,6 +79,8 @@ pub struct Pessoa {
     /// `Ir` ou `Pr`.
     pub titulo: String,
     pub nome: String,
+    /// `None` usa as cores dos visitantes.
+    pub cores: Option<Cores>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -150,13 +160,37 @@ pub struct Gravacao {
     pub fim: Option<f64>,
     pub titulo: String,
     pub opcoes: Vec<String>,
+    /// Nome da sequência de mensagens; vazio quando ela é avulsa.
+    pub sequencia: String,
+    /// Vazio usa o próprio título.
+    pub texto_thumb: String,
     pub descricao: String,
     pub arquivo_final: Option<String>,
     pub publicar_em: Option<String>,
     #[serde(skip)]
     pub envio_url: Option<String>,
     pub youtube_id: Option<String>,
+    /// O vídeo que está no YouTube já recebeu uma thumbnail deste aplicativo.
+    pub thumb_enviada: bool,
     pub tarefas: Vec<Tarefa>,
+}
+
+impl Gravacao {
+    /// Está na fila ou rodando; a que falhou não conta.
+    pub fn fazendo(&self, tipo: Tipo) -> bool {
+        self.tarefas.iter().any(|t| t.tipo == tipo && t.estado != "falhou")
+    }
+
+    /// Os cortes já viraram vídeo.
+    pub fn renderizada(&self) -> bool {
+        self.arquivo_final.is_some() || self.youtube_id.is_some()
+    }
+}
+
+/// Um vídeo que já cumpriu o seu papel e ainda está no computador.
+pub struct Sobra {
+    pub arquivo: String,
+    pub gravacao: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -187,6 +221,21 @@ impl Banco {
             let esquema = include_str!("esquema.sql");
             con.execute_batch(&format!("BEGIN; {esquema} PRAGMA user_version = 1; COMMIT;"))?;
         }
+        if versao < 2 {
+            // A descrição passou a vir pronta, com o culto e a data.
+            refazer_descricoes(&con, |_| "")?;
+            con.pragma_update(None, "user_version", 2)?;
+        }
+        if versao < 3 {
+            // A descrição pronta ganhou o ponto final.
+            refazer_descricoes(&con, |nova| nova.trim_end_matches('.'))?;
+            let esquema = include_str!("esquema-3.sql");
+            con.execute_batch(&format!("BEGIN; {esquema} PRAGMA user_version = 3; COMMIT;"))?;
+        }
+        if versao < 4 {
+            let esquema = include_str!("esquema-4.sql");
+            con.execute_batch(&format!("BEGIN; {esquema} PRAGMA user_version = 4; COMMIT;"))?;
+        }
         // O que estava rodando quando o app fechou volta para a fila.
         con.execute("UPDATE tarefas SET estado = 'fila' WHERE estado = 'rodando'", [])?;
         Ok(Self(Mutex::new(con)))
@@ -211,19 +260,10 @@ impl Banco {
     }
 
     pub fn salvar_config(&self, config: &Config) -> Resultado<()> {
-        let antiga = self.config()?.descricao_padrao;
-        let con = self.con();
-        con.execute(
+        self.con().execute(
             "INSERT INTO config (id, json) VALUES (1, ?1)
              ON CONFLICT (id) DO UPDATE SET json = excluded.json",
             [serde_json::to_string(config)?],
-        )?;
-        // A descrição padrão vale também para as gravações que já estão na
-        // lista, menos as enviadas e aquelas em que a pessoa escreveu outra.
-        con.execute(
-            "UPDATE gravacoes SET descricao = ?1, envio_url = NULL
-             WHERE descricao = ?2 AND ?1 <> ?2 AND youtube_id IS NULL",
-            [&config.descricao_padrao, &antiga],
         )?;
         Ok(())
     }
@@ -231,11 +271,16 @@ impl Banco {
     // ---- pregadores e visitantes ----
 
     pub fn pessoas(&self, cadastro: Cadastro) -> Resultado<Vec<Pessoa>> {
-        let sql = format!("SELECT id, titulo, nome FROM {}", cadastro.tabela());
+        let sql = format!("SELECT * FROM {}", cadastro.tabela());
         let con = self.con();
         let mut consulta = con.prepare(&sql)?;
         let pessoas = consulta.query_map([], |l| {
-            Ok(Pessoa { id: l.get(0)?, titulo: l.get(1)?, nome: l.get(2)? })
+            Ok(Pessoa {
+                id: l.get("id")?,
+                titulo: l.get("titulo")?,
+                nome: l.get("nome")?,
+                cores: json(l, "cores")?,
+            })
         })?;
         Ok(pessoas.collect::<Result<_, _>>()?)
     }
@@ -247,10 +292,11 @@ impl Banco {
         }
         let tabela = cadastro.tabela();
         let sql = match pessoa.id {
-            Some(_) => format!("UPDATE {tabela} SET titulo = ?2, nome = ?3 WHERE id = ?1"),
-            None => format!("INSERT INTO {tabela} (id, titulo, nome) VALUES (?1, ?2, ?3)"),
+            Some(_) => format!("UPDATE {tabela} SET titulo = ?2, nome = ?3, cores = ?4 WHERE id = ?1"),
+            None => format!("INSERT INTO {tabela} (id, titulo, nome, cores) VALUES (?1, ?2, ?3, ?4)"),
         };
-        match self.con().execute(&sql, params![pessoa.id, pessoa.titulo, nome]) {
+        let cores = pessoa.cores.as_ref().map(serde_json::to_string).transpose()?;
+        match self.con().execute(&sql, params![pessoa.id, pessoa.titulo, nome, cores]) {
             Err(e) if e.to_string().contains("UNIQUE") => {
                 Err(Erro::aviso(format!("{nome} já está cadastrado.")))
             }
@@ -269,7 +315,8 @@ impl Banco {
     /// Registra um arquivo encontrado na pasta. Se ele cresceu desde a última
     /// vez, ainda estava sendo gravado: a duração é medida de novo.
     pub fn registrar(&self, arquivo: &str, tamanho: u64, quando: &str, culto: &str) -> Resultado<i64> {
-        let descricao = self.config()?.descricao_padrao;
+        let data = quando.parse::<NaiveDateTime>();
+        let descricao = data.map(|data| nomes::descricao(data, culto)).unwrap_or_default();
         Ok(self.con().query_row(
             "INSERT INTO gravacoes (arquivo, tamanho, gravada_em, culto, descricao)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -290,6 +337,30 @@ impl Banco {
         )?;
         gravacao.tarefas = self.tarefas(id)?;
         Ok(gravacao)
+    }
+
+    /// Todas as gravações que o aplicativo já viu, da mais nova para a mais
+    /// antiga, com ou sem os vídeos no computador.
+    pub fn gravacoes(&self) -> Resultado<Vec<i64>> {
+        let con = self.con();
+        let mut consulta = con.prepare_cached("SELECT id FROM gravacoes ORDER BY gravada_em DESC, id DESC")?;
+        let ids = consulta.query_map([], |l| l.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// Troca o culto. A descrição acompanha enquanto ninguém escrever outra, e a
+    /// nova volta para a tela.
+    pub fn mudar_culto(&self, id: i64, culto: &str) -> Resultado<Option<String>> {
+        let g = self.gravacao(id)?;
+        let data = g.gravada_em.parse::<NaiveDateTime>().ok();
+        let descricao = data
+            .filter(|data| g.descricao == nomes::descricao(*data, &g.culto))
+            .map(|data| nomes::descricao(data, culto));
+        self.gravar(id, "culto", culto)?;
+        if let Some(descricao) = &descricao {
+            self.gravar(id, "descricao", descricao)?;
+        }
+        Ok(descricao)
     }
 
     /// Altera uma coluna da gravação; o nome da coluna vem sempre do código.
@@ -318,6 +389,78 @@ impl Banco {
             ],
         )?;
         Ok(())
+    }
+
+    // ---- vídeos que saem do computador ----
+
+    /// O vídeo final ficou pronto: a gravação bruta vira sobra, junto com a
+    /// versão anterior dele, se ficou em outro arquivo. Acontece tudo de uma
+    /// vez, com o fim da tarefa: nada vira sobra sem o vídeo pronto registrado.
+    pub fn concluir_render(&self, id: i64, arquivo_final: &str, anterior: Option<&str>) -> Resultado<()> {
+        let mut con = self.con();
+        let t = con.transaction()?;
+        dispensar(&t, id, "arquivo")?;
+        if let Some(anterior) = anterior {
+            let sql = "INSERT OR IGNORE INTO sobras (arquivo, gravacao) VALUES (?1, ?2)";
+            t.execute(sql, params![anterior, id])?;
+        }
+        // Vídeo novo, envio novo: o que já subiu era outra versão.
+        t.execute(
+            "UPDATE gravacoes SET arquivo_final = ?2, youtube_id = NULL, envio_url = NULL WHERE id = ?1",
+            params![id, arquivo_final],
+        )?;
+        t.execute("DELETE FROM tarefas WHERE gravacao = ?1 AND tipo IN ('render', 'envio')", [id])?;
+        // Toda pregação publicada fica com a transcrição, mesmo cortada à mão.
+        t.execute(
+            "INSERT INTO tarefas (gravacao, tipo)
+             SELECT id, 'transcricao' FROM gravacoes WHERE id = ?1 AND NOT transcrita
+             ON CONFLICT (gravacao, tipo) DO UPDATE SET estado = 'fila', erro = NULL",
+            [id],
+        )?;
+        Ok(t.commit()?)
+    }
+
+    /// O YouTube recebeu o vídeo inteiro: o final vira sobra.
+    pub fn concluir_video(&self, id: i64, youtube_id: &str) -> Resultado<()> {
+        let mut con = self.con();
+        let t = con.transaction()?;
+        dispensar(&t, id, "arquivo_final")?;
+        t.execute(
+            "UPDATE gravacoes SET youtube_id = ?2, thumb_enviada = 0, envio_url = NULL, arquivo_final = NULL
+             WHERE id = ?1",
+            params![id, youtube_id],
+        )?;
+        Ok(t.commit()?)
+    }
+
+    /// Dispensa os dois vídeos de uma gravação que já está no YouTube.
+    pub fn dispensar_videos(&self, id: i64) -> Resultado<()> {
+        let mut con = self.con();
+        let t = con.transaction()?;
+        dispensar(&t, id, "arquivo")?;
+        dispensar(&t, id, "arquivo_final")?;
+        t.execute("UPDATE gravacoes SET arquivo_final = NULL WHERE id = ?1", [id])?;
+        Ok(t.commit()?)
+    }
+
+    pub fn sobras(&self) -> Resultado<Vec<Sobra>> {
+        let con = self.con();
+        let mut consulta = con.prepare_cached("SELECT arquivo, gravacao FROM sobras")?;
+        let sobras = consulta.query_map([], |l| Ok(Sobra { arquivo: l.get(0)?, gravacao: l.get(1)? }))?;
+        Ok(sobras.collect::<Result<_, _>>()?)
+    }
+
+    pub fn esquecer_sobra(&self, arquivo: &str) -> Resultado<()> {
+        self.con().execute("DELETE FROM sobras WHERE arquivo = ?1", [arquivo])?;
+        Ok(())
+    }
+
+    /// Este caminho já é o do vídeo final de outra gravação, ou o de um vídeo
+    /// que vai ser apagado? Um vídeo novo ali sairia junto com o antigo.
+    pub fn ocupado(&self, arquivo: &str, id: i64) -> Resultado<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sobras WHERE arquivo = ?1) OR EXISTS (
+                       SELECT 1 FROM gravacoes WHERE arquivo_final = ?1 COLLATE NOCASE AND id <> ?2)";
+        Ok(self.con().query_row(sql, params![arquivo, id], |l| l.get(0))?)
     }
 
     // ---- transcrição ----
@@ -450,10 +593,43 @@ impl Banco {
         Ok(())
     }
 
-    pub fn apagar_tarefa(&self, id: i64) -> Resultado<()> {
-        self.con().execute("DELETE FROM tarefas WHERE id = ?1", [id])?;
+    /// O fim do trabalho pode já ter tirado a tarefa, e aí o número dela pode
+    /// ser o de outra, criada em seguida.
+    pub fn apagar_tarefa(&self, t: &Tarefa) -> Resultado<()> {
+        self.con().execute(
+            "DELETE FROM tarefas WHERE id = ?1 AND gravacao = ?2 AND tipo = ?3",
+            params![t.id, t.gravacao, t.tipo.texto()],
+        )?;
         Ok(())
     }
+}
+
+/// Põe a descrição pronta de hoje nas gravações, ainda não enviadas, em que
+/// está a de uma versão antiga do aplicativo.
+fn refazer_descricoes(con: &Connection, antiga: fn(&str) -> &str) -> Resultado<()> {
+    let mut consulta = con
+        .prepare("SELECT id, gravada_em, culto, descricao FROM gravacoes WHERE youtube_id IS NULL")?;
+    let gravacoes: Vec<(i64, String, String, String)> = consulta
+        .query_map([], |l| Ok((l.get(0)?, l.get(1)?, l.get(2)?, l.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, quando, culto, descricao) in gravacoes {
+        let Ok(data) = quando.parse::<NaiveDateTime>() else { continue };
+        let nova = nomes::descricao(data, &culto);
+        if descricao == antiga(&nova) {
+            con.execute("UPDATE gravacoes SET descricao = ?2 WHERE id = ?1", params![id, nova])?;
+        }
+    }
+    Ok(())
+}
+
+/// Marca para sair do computador o vídeo que está nesta coluna.
+fn dispensar(con: &Connection, id: i64, coluna: &'static str) -> Resultado<()> {
+    let sql = format!(
+        "INSERT OR IGNORE INTO sobras (arquivo, gravacao)
+         SELECT {coluna}, id FROM gravacoes WHERE id = ?1 AND {coluna} IS NOT NULL"
+    );
+    con.execute(&sql, [id])?;
+    Ok(())
 }
 
 /// Coluna com JSON, guardada como texto.
@@ -480,11 +656,14 @@ fn ler_gravacao(l: &Row) -> rusqlite::Result<Gravacao> {
         fim: col(l, "fim")?,
         titulo: col(l, "titulo")?,
         opcoes: json(l, "opcoes")?.unwrap_or_default(),
+        sequencia: col(l, "sequencia")?,
+        texto_thumb: col(l, "texto_thumb")?,
         descricao: col(l, "descricao")?,
         arquivo_final: col(l, "arquivo_final")?,
         publicar_em: col(l, "publicar_em")?,
         envio_url: col(l, "envio_url")?,
         youtube_id: col(l, "youtube_id")?,
+        thumb_enviada: col(l, "thumb_enviada")?,
         tarefas: Vec::new(),
     })
 }
@@ -528,32 +707,77 @@ mod testes {
         let pastores: Vec<_> = pregadores.iter().filter(|p| p.titulo == "Pr").collect();
         assert_eq!(pastores[0].nome, "Waldir Ferro");
         assert!(banco.pessoas(Cadastro::Visitantes).unwrap().is_empty());
+        // Cada um com o seu par de cores na thumbnail.
+        let cores: std::collections::HashSet<_> = pregadores.iter().map(|p| p.cores.clone().unwrap()).collect();
+        assert_eq!(cores.len(), 9);
     }
 
     #[test]
     fn visitante_nao_entra_no_cadastro_da_igreja() {
         let banco = Banco::de_teste();
-        let novo = Pessoa { id: None, titulo: "Pr".into(), nome: "  João   Lima ".into() };
+        let novo = Pessoa { id: None, titulo: "Pr".into(), nome: "  João   Lima ".into(), cores: None };
         banco.salvar_pessoa(Cadastro::Visitantes, &novo).unwrap();
-        assert_eq!(banco.pessoas(Cadastro::Visitantes).unwrap()[0].nome, "João Lima");
+        let salvo = banco.pessoas(Cadastro::Visitantes).unwrap().remove(0);
+        assert_eq!((salvo.nome.as_str(), &salvo.cores), ("João Lima", &None));
         assert_eq!(banco.pessoas(Cadastro::Pregadores).unwrap().len(), 9);
 
         let erro = banco.salvar_pessoa(Cadastro::Visitantes, &novo).unwrap_err();
         assert_eq!(erro.to_string(), "João Lima já está cadastrado.");
+
+        let cores = Some(["#102030", "#405060"].map(String::from));
+        banco.salvar_pessoa(Cadastro::Visitantes, &Pessoa { cores: cores.clone(), ..salvo }).unwrap();
+        assert_eq!(banco.pessoas(Cadastro::Visitantes).unwrap()[0].cores, cores);
     }
 
     #[test]
-    fn descricao_padrao_nao_troca_a_que_a_pessoa_escreveu() {
+    fn descricao_acompanha_o_culto_ate_alguem_escrever_outra() {
         let banco = Banco::de_teste();
         let id = banco.gravacao_de_teste();
-        let salvar = |padrao: &str| {
-            let config = Config { descricao_padrao: padrao.into(), ..Config::default() };
-            banco.salvar_config(&config).unwrap();
-            banco.gravacao(id).unwrap().descricao
-        };
-        assert_eq!(salvar("Igreja Batista Independente"), "Igreja Batista Independente");
+        assert_eq!(banco.gravacao(id).unwrap().descricao, "Culto matutino. 27 de setembro de 2026.");
+        let nova = banco.mudar_culto(id, "Santa Ceia").unwrap();
+        assert_eq!(nova.as_deref(), Some("Culto Santa Ceia. 27 de setembro de 2026."));
+
         banco.gravar(id, "descricao", "Escrita à mão").unwrap();
-        assert_eq!(salvar("Outra"), "Escrita à mão");
+        assert_eq!(banco.mudar_culto(id, "Matutino").unwrap(), None);
+        let g = banco.gravacao(id).unwrap();
+        assert_eq!((g.culto.as_str(), g.descricao.as_str()), ("Matutino", "Escrita à mão"));
+    }
+
+    /// Um banco como o de uma versão antiga do aplicativo.
+    fn banco_na_versao(versao: i64, gravacoes: &[(&str, &str, Option<&str>)]) -> Banco {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(include_str!("esquema.sql")).unwrap();
+        con.pragma_update(None, "user_version", versao).unwrap();
+        for (quando, descricao, youtube) in gravacoes {
+            con.execute(
+                "INSERT INTO gravacoes (arquivo, tamanho, gravada_em, culto, descricao, youtube_id)
+                 VALUES (?1, 1, ?1, 'Matutino', ?2, ?3)",
+                params![quando, descricao, youtube],
+            )
+            .unwrap();
+        }
+        Banco::preparar(con).unwrap()
+    }
+
+    #[test]
+    fn banco_antigo_ganha_a_descricao_nas_gravacoes_sem_nenhuma() {
+        let quando = "2026-09-27T10:38:28";
+        let banco = banco_na_versao(1, &[(quando, "", None), ("2026-09-20T09:30:00", "", Some("abc123"))]);
+        assert_eq!(banco.gravacao(1).unwrap().descricao, "Culto matutino. 27 de setembro de 2026.");
+        assert_eq!(banco.gravacao(2).unwrap().descricao, "");
+    }
+
+    #[test]
+    fn descricao_pronta_ganha_o_ponto_final_e_a_escrita_a_mao_nao_muda() {
+        let quando = "2026-09-27T10:38:28";
+        let sem_ponto = "Culto matutino. 27 de setembro de 2026";
+        let casos = [(quando, sem_ponto, None), ("2026-09-20T09:30:00", "", None), ("2026-09-13T09:30:00", "Minha", None)];
+        let banco = banco_na_versao(2, &casos);
+        let descricoes = [1, 2, 3].map(|id| banco.gravacao(id).unwrap().descricao);
+        assert_eq!(descricoes, ["Culto matutino. 27 de setembro de 2026.", "", "Minha"]);
+        // Volta a acompanhar o culto, e as cores entram no cadastro que já existia.
+        assert!(banco.mudar_culto(1, "Oração").unwrap().is_some());
+        assert!(banco.pessoas(Cadastro::Pregadores).unwrap().iter().all(|p| p.cores.is_some()));
     }
 
     #[test]
@@ -637,6 +861,47 @@ mod testes {
         assert_eq!((tarefas.len(), tarefas[0].estado.as_str()), (1, "fila"));
         assert!(banco.tirar_da_fila(id, Tipo::Envio).unwrap());
         assert!(banco.gravacao(id).unwrap().tarefas.is_empty());
+    }
+
+    #[test]
+    fn video_pronto_dispensa_os_antigos_e_garante_a_transcricao() {
+        let banco = Banco::de_teste();
+        let id = banco.gravacao_de_teste();
+        let bruto = banco.gravacao(id).unwrap().arquivo;
+        banco.gravar(id, "youtube_id", "da versão antiga").unwrap();
+        for tipo in [Tipo::Render, Tipo::Transcricao] {
+            banco.enfileirar(id, tipo).unwrap();
+        }
+        let tarefa = banco.pegar_tarefa(&[Tipo::Transcricao]).unwrap().unwrap();
+        banco.falhar_tarefa(tarefa.id, "sem memória").unwrap();
+        banco.concluir_render(id, r"C:\p\novo.mp4", Some(r"C:\p\antigo.mp4")).unwrap();
+
+        let g = banco.gravacao(id).unwrap();
+        assert_eq!((g.arquivo_final.as_deref(), g.youtube_id), (Some(r"C:\p\novo.mp4"), None));
+        let tarefas: Vec<_> = g.tarefas.iter().map(|t| (t.tipo, t.estado.as_str())).collect();
+        assert_eq!(tarefas, [(Tipo::Transcricao, "fila")]);
+        let mut sobras: Vec<_> = banco.sobras().unwrap().into_iter().map(|s| s.arquivo).collect();
+        sobras.sort();
+        assert_eq!(sobras, [r"C:\p\antigo.mp4", bruto.as_str()]);
+
+        // Com o texto inteiro no banco, não há o que transcrever.
+        banco.tirar_da_fila(id, Tipo::Transcricao).unwrap();
+        banco.gravar(id, "transcrita", true).unwrap();
+        banco.concluir_render(id, r"C:\p\novo.mp4", None).unwrap();
+        assert!(banco.gravacao(id).unwrap().tarefas.is_empty());
+    }
+
+    #[test]
+    fn nome_de_outra_gravacao_ou_marcado_para_apagar_esta_ocupado() {
+        let banco = Banco::de_teste();
+        let id = banco.gravacao_de_teste();
+        let outra = banco.registrar(r"C:\v\b.mkv", 1, "2026-09-27T09:21:19", "").unwrap();
+        banco.gravar(id, "arquivo_final", r"C:\p\A.mp4").unwrap();
+        assert!(!banco.ocupado(r"C:\p\A.mp4", id).unwrap(), "é o desta gravação");
+        assert!(banco.ocupado(r"c:\P\a.mp4", outra).unwrap());
+        banco.concluir_video(id, "abc123").unwrap();
+        assert!(banco.ocupado(r"c:\P\a.mp4", id).unwrap(), "vai ser apagado");
+        assert!(!banco.ocupado(r"C:\p\B.mp4", id).unwrap());
     }
 
     #[test]

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Prosa</title>
+  <defs>
+    <linearGradient id="fundo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17273f"/>
+      <stop offset=".25" stop-color="#14223b"/>
+      <stop offset=".5" stop-color="#0f1b31"/>
+      <stop offset=".8" stop-color="#0c182c"/>
+      <stop offset="1" stop-color="#091325"/>
+    </linearGradient>
+    <linearGradient id="sombra">
+      <stop offset="0" stop-color="#040914" stop-opacity=".45"/>
+      <stop offset=".32" stop-color="#040914" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="508" height="508" rx="120" fill="url(#fundo)"/>
+  <rect x="2" y="2" width="508" height="508" rx="120" fill="url(#sombra)"/>
+  <!-- balão de fala: a pregação -->
+  <path d="M125 109H387A48 48 0 0 1 435 157V267A48 48 0 0 1 387 315H214C204 315 200 320 195 328C182 348 159 367 118 378C133 361 143 346 143 333C143 321 137 315 126 315H125A48 48 0 0 1 77 267V157A48 48 0 0 1 125 109Z" fill="none" stroke="#f9f5f1" stroke-width="22" stroke-linejoin="round"/>
+  <g fill="#fbbd35">
+    <!-- cruz -->
+    <rect x="156.5" y="154.5" width="23" height="115" rx="3.5"/>
+    <rect x="124" y="185.5" width="88" height="23" rx="3.5"/>
+    <!-- linhas: a transcrição -->
+    <rect x="254" y="157.5" width="134" height="13" rx="6.5"/>
+    <rect x="254" y="189.5" width="134" height="13" rx="6.5"/>
+    <rect x="254" y="221.5" width="116" height="13" rx="6.5"/>
+    <rect x="254" y="253.5" width="80" height="13" rx="6.5"/>
+    <!-- play: o vídeo -->
+    <path d="M222 366V437L286 401.5Z" stroke="#fbbd35" stroke-width="18" stroke-linejoin="round"/>
+  </g>
+</svg>

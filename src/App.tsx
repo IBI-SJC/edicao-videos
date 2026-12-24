@@ -51,7 +51,10 @@ function Janela() {
     (id: number, campo: Campo, valor: string) => {
       mudou.current = true;
       trocar(id, { [campo]: valor });
-      return tentar(() => api.preencher(id, campo, valor));
+      return tentar(async () => {
+        const descricao = await api.preencher(id, campo, valor);
+        if (descricao !== null) trocar(id, { descricao });
+      });
     },
     [tentar, trocar],
   );
@@ -84,7 +87,7 @@ function Janela() {
   const medidas = useRef(new Set<number>());
   useEffect(() => {
     const falta = gravacoes?.find(
-      (g) => g.duracao === null && !g.gravando && !medidas.current.has(g.id),
+      (g) => g.duracao === null && g.bruto && !g.gravando && !medidas.current.has(g.id),
     );
     if (!falta) return;
     medidas.current.add(falta.id);
@@ -113,6 +116,8 @@ function Janela() {
   const abrir = (qual: number | "ajustes") => tentar(async () => setAberta(qual));
 
   const gravacao = gravacoes?.find((g) => g.id === aberta);
+  const outras = gravacoes?.filter((g) => g !== gravacao) ?? [];
+  const sequencias = [...new Set(outras.map((g) => g.sequencia.trim()).filter(Boolean))];
   return (
     <div className="janela">
       <Lista gravacoes={gravacoes} aberta={aberta} abrir={abrir} />
@@ -124,6 +129,7 @@ function Janela() {
           key={gravacao.id}
           g={gravacao}
           ajustes={ajustes}
+          sequencias={sequencias}
           recarregarAjustes={recarregarAjustes}
           preencher={(campo, valor) => preencher(gravacao.id, campo, valor)}
           trocar={(campos) => trocar(gravacao.id, campos)}

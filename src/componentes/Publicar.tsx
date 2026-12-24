@@ -2,33 +2,38 @@ import { useState } from "react";
 import { CalendarClock, CircleCheck, ExternalLink, LoaderCircle, Lock, Sparkles, Upload } from "lucide-react";
 import { api, type Campo, type DadosDeAjustes, type Gravacao } from "../api";
 import { useTentar } from "../avisos";
-import { camposDeData, dia, hora } from "../formato";
+import { camposDeData, dia, hora, tituloCompleto } from "../formato";
 import { porcento, tarefa } from "../situacao";
+import { gerar } from "../thumbnail/desenho";
+import { conteudo, EditarThumbnail } from "./Thumbnail";
 
 const LIMITE = 100;
 
 interface Props {
   g: Gravacao;
   ajustes: DadosDeAjustes;
+  sequencias: string[];
   preencher: (campo: Campo, valor: string) => Promise<boolean>;
   abrirAjustes: () => void;
 }
 
-export function Publicar({ g, ajustes, preencher, abrirAjustes }: Props) {
+export function Publicar({ g, ajustes, sequencias, preencher, abrirAjustes }: Props) {
   const tentar = useTentar();
   const [agendar, setAgendar] = useState(g.publicarEm !== null);
   const [quando, setQuando] = useState(() => camposDeData(g.publicarEm ? new Date(g.publicarEm) : amanha()));
   const envio = tarefa(g, "envio");
   const enviando = envio !== undefined && envio.estado !== "falhou";
 
-  if (g.youtubeId) return <Enviado g={g} />;
+  if (g.youtubeId) return <Enviado g={g} ajustes={ajustes} preencher={preencher} />;
 
-  const tamanho = [...`${g.titulo.trim()} - ${g.pregador}`].length;
+  const tamanho = [...tituloCompleto(g)].length;
+  const sufixo = tituloCompleto({ ...g, titulo: "", pregador: g.pregador || "pregador" });
   const data = new Date(`${quando.data}T${quando.hora}`);
   const falta = oQueFalta();
 
   function oQueFalta(): string | null {
     if (!ajustes.config.canal) return "Conecte o canal do YouTube em Ajustes.";
+    if (!g.arquivoFinal && !g.bruto) return "O vídeo final não está mais no computador.";
     if (!g.arquivoFinal || tarefa(g, "render")) return "O envio libera quando o vídeo final ficar pronto.";
     if (!g.pregador) return "Escolha o pregador, no alto da tela.";
     if (!g.titulo.trim()) return "Escreva o título.";
@@ -51,10 +56,24 @@ export function Publicar({ g, ajustes, preencher, abrirAjustes }: Props) {
             placeholder="Ideia central da mensagem"
             onChange={(e) => preencher("titulo", e.target.value.replace(/\s*\n\s*/g, " "))}
           />
-          <span>{` - ${g.pregador || "pregador"}`}</span>
+          <span>- {sufixo}</span>
         </div>
         <p className={`dica ${tamanho > LIMITE ? "erro" : ""}`}>{tamanho} de {LIMITE} caracteres</p>
         <Sugestoes g={g} temChave={ajustes.temChaveClaude} escolher={(t) => preencher("titulo", t)} />
+
+        <label htmlFor="sequencia">Sequência</label>
+        <input
+          id="sequencia"
+          list="sequencias"
+          value={g.sequencia}
+          placeholder="Só se a mensagem for parte de uma"
+          onChange={(e) => preencher("sequencia", e.target.value)}
+        />
+        <datalist id="sequencias">
+          {sequencias.map((s) => <option key={s} value={s} />)}
+        </datalist>
+
+        <EditarThumbnail g={g} ajustes={ajustes} preencher={preencher} />
 
         <label htmlFor="descricao">Descrição</label>
         <textarea
@@ -106,9 +125,8 @@ export function Publicar({ g, ajustes, preencher, abrirAjustes }: Props) {
       ) : (
         <div className="linha enviar">
           <span className="dica">
-            {falta ?? (agendar
-              ? `Sobe privado em ${ajustes.config.canal} e fica público ${dia(data)}, às ${hora(data)}.`
-              : `Sobe privado em ${ajustes.config.canal}.`)}
+            {falta ??
+              `Sobe privado em ${ajustes.config.canal}${agendar ? ` e fica público ${dia(data)}, às ${hora(data)}` : ""}. Depois do envio, o vídeo final é apagado do computador.`}
             {!ajustes.config.canal && (
               <> <button className="texto" onClick={abrirAjustes}>Abrir ajustes</button></>
             )}
@@ -116,7 +134,12 @@ export function Publicar({ g, ajustes, preencher, abrirAjustes }: Props) {
           <button
             className="principal"
             disabled={falta !== null}
-            onClick={() => tentar(() => api.enviar(g.id, agendar ? data.toISOString() : null))}
+            onClick={() =>
+              tentar(async () => {
+                const imagem = await gerar(conteudo(g, ajustes));
+                await api.enviar(g.id, agendar ? data.toISOString() : null, imagem);
+              })
+            }
           >
             <Upload /> {envio ? "Tentar de novo" : "Enviar vídeo"}
           </button>
@@ -166,21 +189,51 @@ function Sugestoes(props: { g: Gravacao; temChave: boolean; escolher: (titulo: s
   );
 }
 
-function Enviado({ g }: { g: Gravacao }) {
+function Enviado({ g, ajustes, preencher }: Pick<Props, "g" | "ajustes" | "preencher">) {
   const tentar = useTentar();
   const data = g.publicarEm && new Date(g.publicarEm);
+  // O vídeo já subiu: o envio que ainda existir é só o da thumbnail.
+  const envio = tarefa(g, "envio");
+  const enviando = envio !== undefined && envio.estado !== "falhou";
+  const render = tarefa(g, "render");
+  const renderizando = render !== undefined && render.estado !== "falhou";
   return (
-    <div className="centro">
-      <CircleCheck className="grande pronta" />
-      <h3>{g.titulo} - {g.pregador}</h3>
-      <p className="dica">
-        {!data && "O vídeo está no YouTube como privado. Para publicar, mude a visibilidade no YouTube Studio."}
-        {data && data > new Date() && `O vídeo está privado e fica público ${dia(data)}, às ${hora(data)}.`}
-        {data && data <= new Date() && `O vídeo ficou público ${dia(data)}, às ${hora(data)}.`}
-      </p>
-      <button className="principal" onClick={() => tentar(() => api.abrirNoStudio(g.id))}>
-        <ExternalLink /> Abrir no YouTube Studio
-      </button>
+    <div className="publicar">
+      <div className="enviado">
+        <CircleCheck className="grande pronta" />
+        <h3>{tituloCompleto(g)}</h3>
+        <p className="dica">
+          {!data && "O vídeo está no YouTube como privado. Para publicar, mude a visibilidade no YouTube Studio."}
+          {data && data > new Date() && `O vídeo está privado e fica público ${dia(data)}, às ${hora(data)}.`}
+          {data && data <= new Date() && `O vídeo ficou público ${dia(data)}, às ${hora(data)}.`}
+        </p>
+        <button className="principal" onClick={() => tentar(() => api.abrirNoStudio(g.id))}>
+          <ExternalLink /> Abrir no YouTube Studio
+        </button>
+      </div>
+      <fieldset disabled={enviando}>
+        <EditarThumbnail g={g} ajustes={ajustes} preencher={preencher} />
+      </fieldset>
+      {envio?.estado === "falhou" && <div className="nota erro"><span>{envio.erro}</span></div>}
+      <div className="linha enviar">
+        {g.thumbEnviada && !envio && (
+          <span className="dica">O vídeo já tem uma thumbnail enviada por aqui.</span>
+        )}
+        {envio && (
+          <button className="texto" onClick={() => tentar(() => api.cancelar(g.id, "envio"))}>
+            {enviando ? "Cancelar" : "Dispensar aviso"}
+          </button>
+        )}
+        <button
+          disabled={enviando || renderizando}
+          onClick={() =>
+            tentar(async () => api.enviarThumbnail(g.id, await gerar(conteudo(g, ajustes))))
+          }
+        >
+          {enviando ? <LoaderCircle className="girando" /> : <Upload />}
+          {enviando ? "Enviando a thumbnail" : g.thumbEnviada ? "Trocar thumbnail" : "Enviar thumbnail"}
+        </button>
+      </div>
     </div>
   );
 }

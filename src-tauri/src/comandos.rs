@@ -1,20 +1,21 @@
 //! O que a tela pode pedir.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, ipc::Response};
+use tauri::{AppHandle, Manager, State, WebviewWindow, ipc::Response};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::{
     banco::{Cadastro, Config, Gravacao, Pessoa, Tipo, Trecho},
     erro::{Erro, Resultado},
     fila, gravacoes,
     ia::{self, Pedido},
-    nomes,
+    limpeza, nomes,
     nucleo::Nucleo,
     render,
     segredos::{self, Segredo},
-    sistema, transcricao,
+    sistema, thumbnail, transcricao,
     volume::Volume,
     youtube,
 };
@@ -26,34 +27,60 @@ type N<'a> = State<'a, Arc<Nucleo>>;
 pub struct NaTela {
     #[serde(flatten)]
     gravacao: Gravacao,
+    /// A gravação bruta está na pasta e ainda pode ser usada.
+    bruto: bool,
+    /// Vídeos que já deviam ter sido apagados, mas estão abertos em outro programa.
+    presos: Vec<String>,
     /// O OBS ainda está escrevendo no arquivo.
     gravando: bool,
     /// Pedidos à IA sem resposta ainda.
     pensando: Vec<Pedido>,
 }
 
-/// As gravações da pasta, da mais nova para a mais antiga.
+/// As gravações, da mais nova para a mais antiga.
 #[tauri::command(async)]
 pub fn listar_gravacoes(app: AppHandle, n: N) -> Resultado<Vec<NaTela>> {
-    let pasta = n.banco.config()?.pasta_gravacoes;
+    let _ = limpeza::apagar_sobras(&n);
+    let lista = listar(&n)?;
     // A tela só pode tocar os vídeos desta pasta e os finais feitos pelo app.
     let tocaveis = app.asset_protocol_scope();
-    tocaveis.allow_directory(&pasta, false)?;
+    tocaveis.allow_directory(n.banco.config()?.pasta_gravacoes, false)?;
+    for arquivo in lista.iter().filter_map(|g| g.gravacao.arquivo_final.as_ref()) {
+        tocaveis.allow_file(arquivo)?;
+    }
+    Ok(lista)
+}
+
+/// Junta o que está na pasta com o que já saiu dela, mas deixou no banco a
+/// transcrição ou o vídeo final.
+fn listar(n: &Nucleo) -> Resultado<Vec<NaTela>> {
+    let pasta = n.banco.config()?.pasta_gravacoes;
     let achadas = gravacoes::procurar(Path::new(&pasta))
         .map_err(|_| Erro::aviso(format!("Não consegui abrir a pasta {pasta}. Confira em Ajustes.")))?;
-    let mut lista = Vec::with_capacity(achadas.len());
+    let mut na_pasta = HashSet::new();
     for a in achadas {
         let quando = a.gravada_em.format("%Y-%m-%dT%H:%M:%S").to_string();
         let arquivo = a.arquivo.to_string_lossy();
-        let id = n.banco.registrar(&arquivo, a.tamanho, &quando, nomes::culto(a.gravada_em))?;
+        na_pasta.insert(n.banco.registrar(&arquivo, a.tamanho, &quando, nomes::culto(a.gravada_em))?);
+    }
+    let sobras = n.banco.sobras()?;
+    let mut lista = Vec::with_capacity(na_pasta.len());
+    for id in n.banco.gravacoes()? {
         let mut gravacao = n.gravacao(id)?;
+        let vale_guardar = gravacao.transcrita || gravacao.renderizada();
+        // As que continuam em outra pasta voltam quando ela for escolhida.
+        if !na_pasta.contains(&id) && (!vale_guardar || Path::new(&gravacao.arquivo).exists()) {
+            continue;
+        }
         // O vídeo final pode ter sido apagado ou movido pelo Windows.
         gravacao.arquivo_final.take_if(|f| !Path::new(f).exists());
-        if let Some(arquivo) = &gravacao.arquivo_final {
-            tocaveis.allow_file(arquivo)?;
-        }
+        let arquivo = Path::new(&gravacao.arquivo);
+        let presos = || sobras.iter().filter(|s| s.gravacao == id).map(|s| Path::new(&s.arquivo));
+        let bruto = na_pasta.contains(&id) && !presos().any(|preso| preso == arquivo);
         lista.push(NaTela {
-            gravando: gravacao.duracao.is_none() && sistema::em_gravacao(&a.arquivo),
+            bruto,
+            presos: presos().filter_map(|a| Some(a.file_name()?.to_string_lossy().into())).collect(),
+            gravando: bruto && gravacao.duracao.is_none() && sistema::em_gravacao(arquivo),
             pensando: n.pensando().iter().filter(|(g, _)| *g == id).map(|(_, p)| *p).collect(),
             gravacao,
         });
@@ -121,26 +148,34 @@ pub enum Campo {
     Culto,
     Pregador,
     Titulo,
+    Sequencia,
+    TextoThumb,
     Descricao,
 }
 
 /// Roda na thread principal, e não em paralelo como os outros comandos: cada
-/// tecla digitada chega aqui, e a ordem importa.
+/// tecla digitada chega aqui, e a ordem importa. Devolve a descrição quando ela
+/// muda junto com o culto.
 #[tauri::command]
-pub fn preencher(n: N, id: i64, campo: Campo, valor: String) -> Resultado<()> {
-    let coluna = match campo {
-        Campo::Culto => "culto",
-        Campo::Pregador => "pregador",
-        Campo::Titulo => "titulo",
-        Campo::Descricao => "descricao",
-    };
-    n.banco.gravar(id, coluna, valor)?;
+pub fn preencher(n: N, id: i64, campo: Campo, valor: String) -> Resultado<Option<String>> {
+    let mut descricao = None;
+    match campo {
+        Campo::Culto => descricao = n.banco.mudar_culto(id, &valor)?,
+        Campo::Pregador => n.banco.gravar(id, "pregador", valor)?,
+        Campo::Titulo => n.banco.gravar(id, "titulo", valor)?,
+        Campo::Sequencia => n.banco.gravar(id, "sequencia", valor)?,
+        // Não vai junto com o vídeo: o que já subiu dele continua valendo.
+        Campo::TextoThumb => return n.banco.gravar(id, "texto_thumb", valor).map(|()| None),
+        Campo::Descricao => n.banco.gravar(id, "descricao", valor)?,
+    }
     // Um envio interrompido levaria os dados antigos: recomeça com os novos.
-    n.banco.gravar(id, "envio_url", None::<String>)
+    n.banco.gravar(id, "envio_url", None::<String>)?;
+    Ok(descricao)
 }
 
 #[tauri::command(async)]
 pub fn transcrever(n: N, id: i64) -> Resultado<()> {
+    transcricao::conferir_som(&n, id)?;
     fila::enfileirar(&n, id, Tipo::Transcricao)
 }
 
@@ -160,18 +195,55 @@ pub fn renderizar(n: N, id: i64) -> Resultado<()> {
     fila::enfileirar(&n, id, Tipo::Render)
 }
 
-/// Põe o envio na fila. `publicar_em` vazio mantém o vídeo privado.
+fn exigir_canal() -> Resultado<()> {
+    let conectado = segredos::ler(Segredo::Youtube)?.map(|_| ());
+    conectado.ok_or_else(|| Erro::aviso("Conecte o canal do YouTube em Ajustes."))
+}
+
+/// Põe na fila o envio do vídeo e da thumbnail. `publicar_em` vazio mantém o
+/// vídeo privado.
 #[tauri::command(async)]
-pub fn enviar(n: N, id: i64, publicar_em: Option<String>) -> Resultado<()> {
-    if segredos::ler(Segredo::Youtube)?.is_none() {
-        return Err(Erro::aviso("Conecte o canal do YouTube em Ajustes."));
-    }
+pub fn enviar(n: N, id: i64, publicar_em: Option<String>, imagem: String) -> Resultado<()> {
+    exigir_canal()?;
     if n.banco.gravacao(id)?.publicar_em != publicar_em {
         n.banco.gravar(id, "publicar_em", publicar_em)?;
         n.banco.gravar(id, "envio_url", None::<String>)?;
     }
     youtube::validar(&n.banco.gravacao(id)?)?;
+    thumbnail::guardar(&n, id, &imagem)?;
     fila::enfileirar(&n, id, Tipo::Envio)
+}
+
+/// Põe ou troca a thumbnail do vídeo que já está no YouTube.
+#[tauri::command(async)]
+pub fn enviar_thumbnail(n: N, id: i64, imagem: String) -> Resultado<()> {
+    exigir_canal()?;
+    let g = n.banco.gravacao(id)?;
+    // Sem vídeo enviado, a fila mandaria o vídeo, e isso ninguém confirmou.
+    if g.youtube_id.is_none() || g.fazendo(Tipo::Render) {
+        return Err(Erro::aviso("A thumbnail vai junto com a nova versão do vídeo."));
+    }
+    thumbnail::guardar(&n, id, &imagem)?;
+    fila::enfileirar(&n, id, Tipo::Envio)
+}
+
+/// Salva a thumbnail onde a pessoa escolher, com o nome do vídeo final.
+#[tauri::command(async)]
+pub fn salvar_thumbnail(janela: WebviewWindow, n: N, id: i64, imagem: String) -> Resultado<()> {
+    let g = n.banco.gravacao(id)?;
+    let data = g.gravada_em.parse().map_err(|_| Erro::aviso("Data inválida."))?;
+    let escolhido = janela
+        .dialog()
+        .file()
+        .set_parent(&janela)
+        .set_directory(n.banco.config()?.pasta_finais)
+        .set_file_name(nomes::arquivo_final(data, &g.culto, &g.pregador) + ".png")
+        .add_filter("Imagem PNG", &["png"])
+        .blocking_save_file();
+    if let Some(arquivo) = escolhido.and_then(|a| a.into_path().ok()) {
+        fs::write(arquivo, thumbnail::ler(&imagem)?)?;
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -179,16 +251,20 @@ pub fn cancelar(n: N, id: i64, tipo: Tipo) -> Resultado<()> {
     fila::cancelar(&n, id, tipo)
 }
 
-/// Apaga o vídeo final para liberar espaço. A gravação bruta nunca é apagada.
+/// Apaga do computador os vídeos de uma gravação que já está no YouTube, como
+/// as que foram enviadas antes de o aplicativo fazer isso sozinho.
 #[tauri::command(async)]
-pub fn apagar_final(n: N, id: i64) -> Resultado<()> {
-    if let Some(arquivo) = n.banco.gravacao(id)?.arquivo_final {
-        if Path::new(&arquivo).exists() {
-            fs::remove_file(arquivo)?;
-        }
-        n.banco.gravar(id, "arquivo_final", None::<String>)?;
-        n.mudou();
+pub fn apagar_videos(n: N, id: i64) -> Resultado<()> {
+    let g = n.banco.gravacao(id)?;
+    if g.youtube_id.is_none() || g.fazendo(Tipo::Render) {
+        return Err(Erro::aviso("Os vídeos só podem ser apagados depois do envio ao YouTube."));
     }
+    if !g.transcrita && Path::new(&g.arquivo).exists() {
+        return Err(Erro::aviso("Transcreva a gravação antes de apagar os vídeos, para não perder o texto."));
+    }
+    n.banco.dispensar_videos(id)?;
+    limpeza::apagar_sobras(&n)?;
+    n.mudou();
     Ok(())
 }
 
@@ -287,4 +363,59 @@ pub async fn conectar_youtube(app: AppHandle, n: N<'_>) -> Resultado<()> {
 #[tauri::command(async)]
 pub fn desconectar_youtube(n: N) -> Resultado<()> {
     youtube::desconectar(&n)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn com_gravacoes(nomes: &[&str]) -> (tempfile::TempDir, Arc<Nucleo>) {
+        let pasta = tempfile::tempdir().unwrap();
+        nomes.iter().for_each(|nome| fs::write(pasta.path().join(nome), "x").unwrap());
+        let n = Nucleo::de_teste(pasta.path());
+        let pasta_gravacoes = pasta.path().to_string_lossy().into();
+        n.banco.salvar_config(&Config { pasta_gravacoes, ..Config::default() }).unwrap();
+        (pasta, n)
+    }
+
+    /// O dia de cada gravação da lista e se a bruta está lá.
+    fn dias(lista: &[NaTela]) -> Vec<(&str, bool)> {
+        lista.iter().map(|g| (&g.gravacao.gravada_em[8..10], g.bruto)).collect()
+    }
+
+    #[test]
+    fn gravacao_transcrita_continua_na_lista_sem_o_video() {
+        let videos = ["2026-09-20 18-31-13.mkv", "2026-09-23 19-41-39.mkv", "2026-09-27 10-38-28.mkv"];
+        let (pasta, n) = com_gravacoes(&videos);
+        let antes = listar(&n).unwrap();
+        assert_eq!(dias(&antes), [("27", true), ("23", true), ("20", true)]);
+
+        // A de quarta foi apagada à mão, sem transcrever: não há o que guardar.
+        n.banco.gravar(antes[2].gravacao.id, "transcrita", true).unwrap();
+        videos[..2].iter().for_each(|v| fs::remove_file(pasta.path().join(v)).unwrap());
+        assert_eq!(dias(&listar(&n).unwrap()), [("27", true), ("20", false)]);
+    }
+
+    #[test]
+    fn renderizada_continua_na_lista_e_a_de_outra_pasta_nao_aparece() {
+        let (pasta, n) = com_gravacoes(&["2026-09-20 18-31-13.mkv", "2026-09-27 10-38-28.mkv"]);
+        let id = listar(&n).unwrap()[0].gravacao.id;
+        let pronto = pasta.path().join("Youtube").join("final.mp4");
+        fs::create_dir(pronto.parent().unwrap()).unwrap();
+        fs::write(&pronto, "x").unwrap();
+        n.banco.concluir_render(id, &pronto.to_string_lossy(), None).unwrap();
+
+        // Aberta em outro programa, ela ainda está na pasta, mas não serve mais.
+        let lista = listar(&n).unwrap();
+        assert_eq!(dias(&lista), [("27", false), ("20", true)]);
+        assert_eq!(lista[0].presos, ["2026-09-27 10-38-28.mkv"]);
+        limpeza::apagar_sobras(&n).unwrap();
+        let lista = listar(&n).unwrap();
+        assert!(lista[0].presos.is_empty() && lista[0].gravacao.arquivo_final.is_some());
+
+        let outra = tempfile::tempdir().unwrap();
+        let pasta_gravacoes = outra.path().to_string_lossy().into();
+        n.banco.salvar_config(&Config { pasta_gravacoes, ..Config::default() }).unwrap();
+        assert_eq!(dias(&listar(&n).unwrap()), [("27", false)]);
+    }
 }

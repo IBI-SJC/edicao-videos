@@ -26,7 +26,8 @@ export function Transcricao(props: Props) {
   const lista = useRef<HTMLOListElement>(null);
   const primeira = trechos.findIndex((t) => g.inicio === null || t.fim > g.inicio + FOLGA);
   const ultima = trechos.findLastIndex((t) => g.fim === null || t.inicio < g.fim - FOLGA);
-  const atual = trechos.findLastIndex((t) => t.inicio <= tempo);
+  // Os tempos são os da gravação bruta: não servem para o vídeo final.
+  const atual = g.bruto ? trechos.findLastIndex((t) => t.inicio <= tempo) : -1;
   const alvo = ponta === "inicio" ? primeira : ultima;
 
   useEffect(() => {
@@ -60,6 +61,7 @@ export function Transcricao(props: Props) {
               i === primeira && g.inicio !== null ? "inicio" : i === ultima && g.fim !== null ? "fim" : ""
             }
             atual={i === atual}
+            soLeitura={!g.bruto}
             falta={!g.transcrita && i > 0 && t.inicio - trechos[i - 1].fim > 60}
             ouvir={ouvir}
             cortar={cortar}
@@ -77,17 +79,27 @@ const Frase = memo(function Frase(props: {
   marca: string;
   atual: boolean;
   falta: boolean;
+  soLeitura: boolean;
   ouvir: (tempo: number) => void;
   cortar: (i: number) => void;
 }) {
-  const { i, trecho, fora, marca, atual, falta } = props;
+  const { i, trecho, fora, marca, atual, falta, soLeitura } = props;
   return (
     <li className={[fora && "fora", marca && `marca-${marca}`, atual && "atual"].filter(Boolean).join(" ")}>
       {falta && <p className="dica falta">O meio ainda está sendo transcrito.</p>}
-      <button className="hora" title="Ouvir daqui" onClick={() => props.ouvir(trecho.inicio)}>
-        {relogio(trecho.inicio)}
-      </button>
-      <button className="frase" onClick={() => props.cortar(i)}>{trecho.texto}</button>
+      {soLeitura ? (
+        <>
+          <span className="hora">{relogio(trecho.inicio)}</span>
+          <span className="frase">{trecho.texto}</span>
+        </>
+      ) : (
+        <>
+          <button className="hora" title="Ouvir daqui" onClick={() => props.ouvir(trecho.inicio)}>
+            {relogio(trecho.inicio)}
+          </button>
+          <button className="frase" onClick={() => props.cortar(i)}>{trecho.texto}</button>
+        </>
+      )}
     </li>
   );
 });
@@ -96,12 +108,13 @@ const Frase = memo(function Frase(props: {
 function Andamento({ g, ponta, temChave, abrirAjustes }: Props) {
   const tentar = useTentar();
   const t = tarefa(g, "transcricao");
-  const pensando = g.pensando.includes("cortes");
-  const faltaCorte = g.inicio === null || g.fim === null;
-  const aviso = g.avisoIa ?? (g.transcrita && g.sugestao && faltaCorte
+  // Sem a gravação bruta não há mais o que cortar: fica só o texto, para ler.
+  const pensando = g.bruto && g.pensando.includes("cortes");
+  const faltaCorte = g.bruto && (g.inicio === null || g.fim === null);
+  const aviso = g.bruto && (g.avisoIa ?? (g.transcrita && g.sugestao && faltaCorte
     ? "A IA não achou todos os cortes. Escolha na lista ou peça de novo."
-    : null);
-  const sugerir = temChave && !pensando && (g.transcrita || g.sugestao || aviso) && (
+    : null));
+  const sugerir = g.bruto && temChave && !pensando && (g.transcrita || g.sugestao || aviso) && (
     <button className="texto" onClick={() => tentar(() => api.sugerir(g.id, "cortes"))}>
       <Sparkles /> {g.sugestao ? "Sugerir de novo" : "Sugerir cortes"}
     </button>
@@ -114,7 +127,7 @@ function Andamento({ g, ponta, temChave, abrirAjustes }: Props) {
           <LoaderCircle className="girando" />
           <span>
             {t.estado === "fila" ? "A transcrição continua em seguida" : "Transcrevendo o restante"} (
-            {porcento(t.progresso)}). Já dá para ajustar os cortes.
+            {porcento(t.progresso)}).{g.bruto && " Já dá para ajustar os cortes."}
           </span>
           <button className="texto" onClick={() => tentar(() => api.cancelar(g.id, "transcricao"))}>
             Parar
@@ -140,10 +153,14 @@ function Andamento({ g, ponta, temChave, abrirAjustes }: Props) {
       )}
       {aviso && sugerir && <div className="nota atencao"><span>{aviso}</span>{sugerir}</div>}
       <div className="linha">
-        <p className="dica">
-          Clique em qualquer frase para mover o <strong>{ponta === "inicio" ? "início" : "fim"}</strong>.
-          Clique no horário para ouvir.
-        </p>
+        {g.bruto ? (
+          <p className="dica">
+            Clique em qualquer frase para mover o <strong>{ponta === "inicio" ? "início" : "fim"}</strong>.
+            Clique no horário para ouvir.
+          </p>
+        ) : (
+          <p className="dica">O que está riscado ficou fora do vídeo.</p>
+        )}
         {!aviso && sugerir}
       </div>
     </>
@@ -158,8 +175,15 @@ function SemTranscricao({ g }: { g: Gravacao }) {
     return (
       <div className="centro">
         <LoaderCircle className="girando grande" />
-        <h3>{t.estado === "fila" ? "Na fila para transcrever" : "Transcrevendo o começo e o fim"}</h3>
-        <p className="dica">Os cortes aparecem aqui em alguns minutos. Pode usar o computador normalmente.</p>
+        <h3>
+          {t.estado === "fila"
+            ? "Na fila para transcrever"
+            : g.bruto ? "Transcrevendo o começo e o fim" : "Transcrevendo"}
+        </h3>
+        <p className="dica">
+          {g.bruto ? "Os cortes aparecem" : "O texto aparece"} aqui em alguns minutos. Pode usar o
+          computador normalmente.
+        </p>
         <button onClick={() => tentar(() => api.cancelar(g.id, "transcricao"))}>Cancelar</button>
       </div>
     );
@@ -169,10 +193,21 @@ function SemTranscricao({ g }: { g: Gravacao }) {
       <div className="centro">
         <MicOff className="grande" />
         <h3>Nenhuma fala nesta gravação</h3>
-        <p className="dica">
-          Confira no player se o som foi gravado. Para usar o vídeo mesmo assim, leve-o até o ponto
-          certo e clique em "Cortar em".
-        </p>
+        {g.bruto && (
+          <p className="dica">
+            Confira no player se o som foi gravado. Para usar o vídeo mesmo assim, leve-o até o
+            ponto certo e clique em "Cortar em".
+          </p>
+        )}
+      </div>
+    );
+  }
+  if (!g.bruto) {
+    return (
+      <div className="centro">
+        <Captions className="grande" />
+        <h3>Esta gravação ainda não foi transcrita</h3>
+        <button onClick={() => tentar(() => api.transcrever(g.id))}>Transcrever</button>
       </div>
     );
   }

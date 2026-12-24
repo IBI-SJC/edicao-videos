@@ -16,18 +16,25 @@ export function VideoFinal({ g, refazer, tentarDeNovo }: Props) {
   const render = tarefa(g, "render");
 
   async function apagar() {
+    const quais = [g.bruto && "a gravação bruta", g.arquivoFinal && "o vídeo final"].filter(Boolean);
     const certeza = await ask(
-      "O vídeo final será apagado do computador, sem passar pela lixeira. A gravação bruta continua guardada.",
-      { title: "Apagar o vídeo final?", kind: "warning", okLabel: "Apagar", cancelLabel: "Cancelar" },
+      `Vou apagar ${quais.join(" e ")}, sem passar pela lixeira. O vídeo continua no YouTube, e a transcrição, neste aplicativo.`,
+      { title: "Apagar do computador?", kind: "warning", okLabel: "Apagar", cancelLabel: "Cancelar" },
     );
-    if (certeza) await tentar(() => api.apagarFinal(g.id));
+    if (certeza) await tentar(() => api.apagarVideos(g.id));
   }
 
   if (render?.estado === "falhou") {
     return (
       <div className="nota erro">
         <span>{render.erro}</span>
-        <button className="texto" onClick={tentarDeNovo}>Tentar de novo</button>
+        {g.bruto ? (
+          <button className="texto" onClick={tentarDeNovo}>Tentar de novo</button>
+        ) : (
+          <button className="texto" onClick={() => tentar(() => api.cancelar(g.id, "render"))}>
+            Dispensar aviso
+          </button>
+        )}
       </div>
     );
   }
@@ -49,23 +56,23 @@ export function VideoFinal({ g, refazer, tentarDeNovo }: Props) {
       </div>
     );
   }
-  if (!g.arquivoFinal) {
-    return (
-      <div className="nota">
-        <span>
-          {g.youtubeId ? "O vídeo final já foi apagado do computador." : "Aprove os cortes para gerar o vídeo final."}
-        </span>
-        {!g.youtubeId && <button className="texto" onClick={refazer}>Ir para os cortes</button>}
-      </div>
-    );
-  }
+  if (!g.arquivoFinal && !g.bruto) return null;
   return (
     <div className="video-final">
-      <p className="dica">{g.arquivoFinal.split("\\").pop()}</p>
+      <p className="dica">
+        {g.arquivoFinal?.split("\\").pop() ??
+          (g.youtubeId
+            ? "O vídeo final já foi apagado do computador."
+            : "Aprove os cortes para gerar o vídeo final.")}
+      </p>
       <div className="linha">
-        <button onClick={() => tentar(() => api.mostrarFinal(g.id))}><FolderOpen /> Mostrar na pasta</button>
-        <button onClick={refazer}><Scissors /> Mudar os cortes</button>
-        {g.youtubeId && <button onClick={apagar}><Trash2 /> Apagar vídeo final</button>}
+        {g.arquivoFinal && (
+          <button onClick={() => tentar(() => api.mostrarFinal(g.id))}><FolderOpen /> Mostrar na pasta</button>
+        )}
+        {g.bruto && (
+          <button onClick={refazer}><Scissors /> {g.arquivoFinal ? "Mudar os cortes" : "Ir para os cortes"}</button>
+        )}
+        {g.youtubeId && <button onClick={apagar}><Trash2 /> Apagar do computador</button>}
       </div>
     </div>
   );

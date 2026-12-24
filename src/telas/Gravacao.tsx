@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronRight, LoaderCircle } from "lucide-react";
+import { Check, ChevronRight, LoaderCircle, VideoOff } from "lucide-react";
 import { api, type Campo, type DadosDeAjustes, type Gravacao, type Ponta, type Trecho } from "../api";
 import { useTentar } from "../avisos";
 import { Cortes } from "../componentes/Cortes";
@@ -9,7 +9,7 @@ import { Pregador } from "../componentes/Pregador";
 import { Publicar } from "../componentes/Publicar";
 import { Transcricao } from "../componentes/Transcricao";
 import { VideoFinal } from "../componentes/VideoFinal";
-import { dia, duracao, hora } from "../formato";
+import { dia, duracao, hora, relogio } from "../formato";
 import { type Passo, passos, tarefa } from "../situacao";
 
 const PASSOS: [Passo, string][] = [
@@ -23,6 +23,8 @@ const CULTOS = ["Matutino", "Evangelístico", "Oração"];
 interface Props {
   g: Gravacao;
   ajustes: DadosDeAjustes;
+  /** Nomes já usados em outras gravações. */
+  sequencias: string[];
   recarregarAjustes: () => Promise<unknown>;
   preencher: (campo: Campo, valor: string) => Promise<boolean>;
   trocar: (campos: Partial<Gravacao>) => void;
@@ -30,7 +32,7 @@ interface Props {
 }
 
 export function TelaGravacao(props: Props) {
-  const { g, ajustes, recarregarAjustes, preencher, trocar, abrirAjustes } = props;
+  const { g, ajustes, sequencias, recarregarAjustes, preencher, trocar, abrirAjustes } = props;
   const tentar = useTentar();
   const video = useRef<HTMLVideoElement>(null);
   const [tempo, setTempo] = useState(0);
@@ -47,9 +49,11 @@ export function TelaGravacao(props: Props) {
   const [final, setFinal] = useState({ renderizando, versao: Date.now() });
   if (final.renderizando !== renderizando) setFinal({ renderizando, versao: Date.now() });
 
-  // Na hora de publicar, o que interessa conferir é o vídeo pronto.
-  const pronto = publicando && !renderizando ? g.arquivoFinal : null;
-  const endereco = pronto ? `${convertFileSrc(pronto)}?${final.versao}` : convertFileSrc(g.arquivo);
+  // Na hora de publicar, o que interessa conferir é o vídeo pronto. Depois que
+  // a gravação bruta é apagada, ele é o único que resta.
+  const pronto = (publicando && !renderizando) || !g.bruto ? g.arquivoFinal : null;
+  const bruto = g.bruto ? convertFileSrc(g.arquivo) : null;
+  const endereco = pronto ? `${convertFileSrc(pronto)}?${final.versao}` : bruto;
   const estados = passos(g);
 
   function irPara(t: number) {
@@ -121,23 +125,35 @@ export function TelaGravacao(props: Props) {
       </header>
       <div className="colunas">
         <section>
-          <video
-            key={endereco}
-            ref={video}
-            src={endereco}
-            controls
-            preload="metadata"
-            onTimeUpdate={(e) => setTempo(e.currentTarget.currentTime)}
-            onError={() => setSemPlayer(endereco)}
-          />
+          {endereco ? (
+            <video
+              key={endereco}
+              ref={video}
+              src={endereco}
+              controls
+              preload="metadata"
+              onTimeUpdate={(e) => setTempo(e.currentTarget.currentTime)}
+              onError={() => setSemPlayer(endereco)}
+            />
+          ) : (
+            <SemVideo g={g} />
+          )}
           {semPlayer === endereco && (
             <div className="nota atencao">
               O player não abre este formato de vídeo. A transcrição, os cortes e a renderização
               funcionam assim mesmo.
             </div>
           )}
+          {g.presos.length > 0 && (
+            <div className="nota atencao">
+              Falta apagar {g.presos.join(" e ")}, que está em uso por outro programa. O aplicativo
+              tenta de novo sozinho.
+            </div>
+          )}
           {publicando ? (
             <VideoFinal g={g} refazer={() => setPublicando(false)} tentarDeNovo={aprovar} />
+          ) : !g.bruto ? (
+            <CortesFeitos g={g} />
           ) : (
             <Cortes
               g={g}
@@ -154,7 +170,13 @@ export function TelaGravacao(props: Props) {
         </section>
         <section>
           {publicando ? (
-            <Publicar g={g} ajustes={ajustes} preencher={preencher} abrirAjustes={abrirAjustes} />
+            <Publicar
+              g={g}
+              ajustes={ajustes}
+              sequencias={sequencias}
+              preencher={preencher}
+              abrirAjustes={abrirAjustes}
+            />
           ) : (
             <Transcricao
               g={g}
@@ -173,6 +195,33 @@ export function TelaGravacao(props: Props) {
         </section>
       </div>
     </main>
+  );
+}
+
+/** O lugar do player quando nenhum dos vídeos está mais no computador. */
+function SemVideo({ g }: { g: Gravacao }) {
+  return (
+    <div className="sem-video">
+      <VideoOff className="grande" />
+      <p>
+        {g.youtubeId
+          ? "O vídeo está no YouTube e já foi apagado deste computador."
+          : "Os vídeos desta gravação não estão mais no computador."}
+      </p>
+      {g.transcrita && <p className="dica">A transcrição continua guardada aqui.</p>}
+    </div>
+  );
+}
+
+/** Sem a gravação bruta não há como cortar de novo: ficam os tempos usados. */
+function CortesFeitos({ g }: { g: Gravacao }) {
+  return (
+    <p className="dica">
+      A gravação bruta já foi apagada
+      {g.inicio !== null && g.fim !== null
+        ? `, e os cortes não mudam mais: a mensagem foi de ${relogio(g.inicio)} a ${relogio(g.fim)}.`
+        : "."}
+    </p>
   );
 }
 

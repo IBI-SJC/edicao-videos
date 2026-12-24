@@ -12,7 +12,9 @@ use std::{
     sync::OnceLock,
 };
 
+use tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID;
 use windows_sys::Win32::{
+    Foundation::HWND,
     Storage::FileSystem::{FILE_SHARE_READ, GetDiskFreeSpaceExW},
     System::{
         JobObjects::{
@@ -20,9 +22,13 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
+        LibraryLoader::GetModuleHandleW,
         Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
     },
-    UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+    UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LoadImageW, MB_ICONERROR, MB_OK, MessageBoxW,
+        SendMessageW, WM_SETICON,
+    },
 };
 
 /// Faz o programa terminar junto com o app, mesmo se o app for encerrado à força.
@@ -51,8 +57,23 @@ pub fn manter_acordado(sim: bool) {
 
 /// Uma caixa de aviso do Windows, para quando nem a janela do app abriu.
 pub fn avisar(texto: &str) {
-    let (texto, titulo) = (para_windows(texto), para_windows("Editor de Pregações"));
+    let (texto, titulo) = (para_windows(texto), para_windows("Prosa"));
     unsafe { MessageBoxW(null_mut(), texto.as_ptr(), titulo.as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
+/// Põe na janela o ícone desenhado para o tamanho exato da barra de título e da
+/// barra de tarefas. O Tauri põe um só, de 32 px, e o Windows borra ao encolher.
+pub fn ajustar_icone(janela: HWND, escala: f64) {
+    let numero = WINDOWS_APP_ICON_RESOURCE_ID as usize as *const u16;
+    for (tipo, lado) in [(ICON_SMALL, 16.0), (ICON_BIG, 24.0)] {
+        let lado = (lado * escala).round() as i32;
+        unsafe {
+            let icone = LoadImageW(GetModuleHandleW(null()), numero, IMAGE_ICON, lado, lado, 0);
+            if !icone.is_null() {
+                SendMessageW(janela, WM_SETICON, tipo as usize, icone as isize);
+            }
+        }
+    }
 }
 
 fn para_windows(texto: impl AsRef<OsStr>) -> Vec<u16> {
@@ -67,6 +88,11 @@ pub fn espaco_livre(pasta: &Path) -> io::Result<u64> {
         0 => Err(io::Error::last_os_error()),
         _ => Ok(livres),
     }
+}
+
+/// Espera o arquivo sair da memória do Windows e ficar mesmo gravado no disco.
+pub fn garantir_no_disco(arquivo: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(arquivo)?.sync_all()
 }
 
 /// O OBS (ou outro programa) ainda está escrevendo neste arquivo?

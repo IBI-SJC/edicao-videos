@@ -1,9 +1,10 @@
 import { type FormEvent, type ReactNode, useRef, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Check, LoaderCircle, Pencil, Plus, Trash2, X } from "lucide-react";
-import { api, type Cadastro, type Config, type DadosDeAjustes, type Pessoa } from "../api";
+import { api, type Cadastro, type Config, type Cores, type DadosDeAjustes, type Pessoa } from "../api";
 import { useTentar } from "../avisos";
-import { comTitulo, emOrdem } from "../componentes/Pregador";
+import { comTitulo, emOrdem, VAZIA } from "../componentes/Pregador";
+import { Thumbnail } from "../componentes/Thumbnail";
 
 const MODELOS = [
   ["claude-opus-5-5", "Claude Opus 5.5 (recomendado)"],
@@ -15,6 +16,15 @@ const PAGINA_DE_CREDITOS = "https://platform.claude.com/spending/billing";
 const MODO_PESSOAL = "https://console.cloud.google.com/auth/overview/personal";
 const API_DO_YOUTUBE = "https://console.cloud.google.com/apis/library/youtube.googleapis.com";
 const VIDEOS = [{ name: "Vídeos", extensions: ["mp4", "mov", "mkv"] }];
+/** Cores oferecidas a quem entra no cadastro: as primeiras que ninguém usa. */
+const PARES: Cores[] = [
+  ["#e0566b", "#b03a63"],
+  ["#dd9a2b", "#b5701e"],
+  ["#2f8f9d", "#2b5c8a"],
+  ["#ee7fb4", "#cf5a9a"],
+  ["#a9764f", "#7d5540"],
+  ["#5b7fd6", "#2f4fa3"],
+];
 
 interface Props {
   dados: DadosDeAjustes;
@@ -36,11 +46,18 @@ export function TelaAjustes({ dados, recarregar }: Props) {
     <main className="ajustes">
       <h2>Ajustes</h2>
 
-      <Secao titulo="Irmãos e pastores" dica="Aparecem na escolha do pregador e no fim do título.">
+      <Secao
+        titulo="Irmãos e pastores"
+        dica="Aparecem na escolha do pregador e no fim do título. Cada um tem as suas cores na thumbnail."
+      >
         <Pessoas cadastro="pregadores" pessoas={dados.pregadores} agir={agir} />
       </Secao>
       <Secao titulo="Visitantes" dica="Registro à parte, para quem prega de vez em quando.">
         <Pessoas cadastro="visitantes" pessoas={dados.visitantes} agir={agir} />
+        <CoresDosVisitantes
+          salvas={config.coresVisitantes}
+          salvar={(coresVisitantes) => salvar({ coresVisitantes })}
+        />
       </Secao>
 
       <Secao
@@ -53,7 +70,10 @@ export function TelaAjustes({ dados, recarregar }: Props) {
           salvar={(promptCortes) => salvar({ promptCortes })}
         />
       </Secao>
-      <Secao titulo="Prompt do título" dica="Como a IA escreve a primeira parte do título. O pregador entra sozinho.">
+      <Secao
+        titulo="Prompt do título"
+        dica="Como a IA escreve a primeira parte do título. A sequência e o pregador entram sozinhos."
+      >
         <Prompt
           salvo={config.promptTitulo}
           padrao={dados.promptTituloPadrao}
@@ -73,14 +93,12 @@ export function TelaAjustes({ dados, recarregar }: Props) {
 
       <Secao titulo="YouTube" dica="Os vídeos sempre sobem como privados.">
         <Youtube canal={config.canal} temCredencial={dados.temCredencialGoogle} agir={agir} />
-        <Texto
-          rotulo="Descrição que já vem preenchida"
-          salvo={config.descricaoPadrao}
-          salvar={(descricaoPadrao) => salvar({ descricaoPadrao })}
-        />
       </Secao>
 
-      <Secao titulo="Pastas e vinhetas">
+      <Secao
+        titulo="Pastas e vinhetas"
+        dica="A gravação bruta é apagada quando o vídeo fica pronto, e o vídeo pronto, depois do envio ao YouTube. As transcrições continuam guardadas."
+      >
         <Caminho rotulo="Gravações do OBS" valor={config.pastaGravacoes} pasta
           escolher={(pastaGravacoes) => salvar({ pastaGravacoes })} />
         <Caminho rotulo="Vídeos prontos" valor={config.pastaFinais} pasta
@@ -118,10 +136,12 @@ function Secao({ titulo, dica, children }: { titulo: string; dica?: string; chil
 }
 
 type Agir = (acao: () => Promise<unknown>) => Promise<boolean>;
-const VAZIA: Pessoa = { id: null, titulo: "Ir", nome: "" };
 
 function Pessoas({ cadastro, pessoas, agir }: { cadastro: Cadastro; pessoas: Pessoa[]; agir: Agir }) {
   const [edicao, setEdicao] = useState<Pessoa | null>(null);
+  const livres = PARES.find(([cor]) => !pessoas.some((p) => p.cores?.[0] === cor)) ?? PARES[0];
+  const editar = (p: Pessoa) =>
+    setEdicao(cadastro === "pregadores" ? { ...p, cores: p.cores ?? livres } : p);
 
   async function salvar(evento: FormEvent) {
     evento.preventDefault();
@@ -155,6 +175,9 @@ function Pessoas({ cadastro, pessoas, agir }: { cadastro: Cadastro; pessoas: Pes
       />
       <button className="icone" aria-label="Salvar"><Check /></button>
       <button type="button" className="icone" aria-label="Cancelar" onClick={() => setEdicao(null)}><X /></button>
+      {edicao.cores && (
+        <EscolherCores cores={edicao.cores} mudar={(cores) => setEdicao({ ...edicao, cores })} />
+      )}
     </form>
   );
   return (
@@ -164,8 +187,9 @@ function Pessoas({ cadastro, pessoas, agir }: { cadastro: Cadastro; pessoas: Pes
           <li key={p.id}>
             {edicao?.id === p.id ? formulario : (
               <>
+                {p.cores && <i className="amostra" style={{ background: degrade(p.cores) }} />}
                 <span>{comTitulo(p)}</span>
-                <button className="icone" aria-label={`Editar ${p.nome}`} onClick={() => setEdicao(p)}><Pencil /></button>
+                <button className="icone" aria-label={`Editar ${p.nome}`} onClick={() => editar(p)}><Pencil /></button>
                 <button className="icone" aria-label={`Remover ${p.nome}`} onClick={() => remover(p)}><Trash2 /></button>
               </>
             )}
@@ -173,9 +197,43 @@ function Pessoas({ cadastro, pessoas, agir }: { cadastro: Cadastro; pessoas: Pes
         ))}
       </ul>
       {edicao?.id === null ? formulario : (
-        <button className="texto" onClick={() => setEdicao(VAZIA)}><Plus /> Cadastrar</button>
+        <button className="texto" onClick={() => editar(VAZIA)}><Plus /> Cadastrar</button>
       )}
     </>
+  );
+}
+
+const degrade = ([esquerda, direita]: Cores) => `linear-gradient(to right, ${esquerda}, ${direita})`;
+
+/** As duas cores do fundo, ao lado de como a thumbnail fica com elas. */
+function EscolherCores({ cores, mudar }: { cores: Cores; mudar: (cores: Cores) => void }) {
+  return (
+    <div className="cores">
+      <Thumbnail titulo="Título da mensagem" sequencia="" cores={cores} />
+      {["Cor da esquerda", "Cor da direita"].map((rotulo, i) => (
+        <label key={rotulo}>
+          {rotulo}
+          <input
+            type="color"
+            value={cores[i]}
+            onChange={(e) => mudar(cores.with(i, e.target.value) as Cores)}
+          />
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function CoresDosVisitantes({ salvas, salvar }: { salvas: Cores; salvar: (cores: Cores) => unknown }) {
+  const [cores, setCores] = useState(salvas);
+  return (
+    <div>
+      <p className="dica">Cores da thumbnail, as mesmas para todos os visitantes.</p>
+      <EscolherCores cores={cores} mudar={setCores} />
+      {String(cores) !== String(salvas) && (
+        <button className="principal" onClick={() => salvar(cores)}>Salvar cores</button>
+      )}
+    </div>
   );
 }
 

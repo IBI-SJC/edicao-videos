@@ -5,11 +5,13 @@ mod ffmpeg;
 mod fila;
 mod gravacoes;
 mod ia;
+mod limpeza;
 mod nomes;
 mod nucleo;
 mod render;
 mod segredos;
 mod sistema;
+mod thumbnail;
 mod transcricao;
 mod volume;
 mod youtube;
@@ -29,16 +31,22 @@ use crate::{
     nucleo::{Evento, Nucleo},
 };
 
+/// Outra pasta de dados, para testar sem tocar nos dados de verdade.
+const DADOS_DE_TESTE: &str = "PROSA_DADOS";
+
 pub fn run() {
-    tauri::Builder::default()
-        // Abrir o app de novo só traz para a frente a janela que já existe.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+    let mut app = tauri::Builder::default();
+    // Abrir o app de novo só traz para a frente a janela que já existe. Com
+    // outra pasta de dados não há banco em disputa, e o teste abre ao lado.
+    if std::env::var_os(DADOS_DE_TESTE).is_none() {
+        app = app.plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(janela) = app.get_webview_window("main") {
                 let _ = janela.unminimize();
                 let _ = janela.set_focus();
             }
-        }))
-        .plugin(tauri_plugin_dialog::init())
+        }));
+    }
+    app.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let avisar = |e: &Erro| sistema::avisar(&format!("Não consegui abrir o aplicativo.\n\n{e}"));
@@ -48,12 +56,13 @@ pub fn run() {
             comandos::abrir_endereco,
             comandos::abrir_no_studio,
             comandos::ajustes,
-            comandos::apagar_final,
+            comandos::apagar_videos,
             comandos::cancelar,
             comandos::conectar_youtube,
             comandos::cortar_na_frase,
             comandos::desconectar_youtube,
             comandos::enviar,
+            comandos::enviar_thumbnail,
             comandos::importar_credencial_google,
             comandos::listar_gravacoes,
             comandos::medir_duracao,
@@ -65,6 +74,7 @@ pub fn run() {
             comandos::salvar_chave_claude,
             comandos::salvar_config,
             comandos::salvar_pessoa,
+            comandos::salvar_thumbnail,
             comandos::sugerir,
             comandos::transcrever,
             comandos::trechos,
@@ -80,9 +90,10 @@ pub fn run() {
 }
 
 fn preparar(app: &mut App) -> Resultado<()> {
-    // A variável permite testar sem tocar nos dados de verdade.
-    let dados = match std::env::var_os("EDITOR_PREGACOES_DADOS") {
+    let dados = match std::env::var_os(DADOS_DE_TESTE) {
         Some(pasta) => PathBuf::from(pasta),
+        // A pasta tem o nome do `identifier`, que é de antes de o app se chamar
+        // Prosa. Se ele mudar, o app abre vazio, sem as transcrições.
         None => app.path().app_local_data_dir()?,
     };
     fs::create_dir_all(&dados)?;
@@ -104,6 +115,12 @@ fn preparar(app: &mut App) -> Resultado<()> {
     let nucleo = Arc::new(Nucleo::novo(banco, dados, Ferramentas(ferramentas), avisar));
     fila::iniciar(&nucleo);
     app.manage(nucleo);
+
+    if let Some(janela) = app.get_webview_window("main")
+        && let (Ok(alca), Ok(escala)) = (janela.hwnd(), janela.scale_factor())
+    {
+        sistema::ajustar_icone(alca.0, escala);
+    }
     Ok(())
 }
 

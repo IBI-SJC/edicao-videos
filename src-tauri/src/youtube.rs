@@ -2,7 +2,7 @@
 //! data marcada, é o próprio YouTube que o torna público naquela hora.
 
 use std::{
-    io::SeekFrom,
+    io::{ErrorKind, SeekFrom},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Duration,
 };
@@ -11,14 +11,14 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use reqwest::{
     Client, Response, StatusCode,
-    header::{CONTENT_RANGE, LOCATION, RANGE},
+    header::{CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    fs::File,
+    fs::{self, File},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::TcpListener,
     time::{sleep, timeout},
@@ -31,6 +31,7 @@ use crate::{
     nomes,
     nucleo::{Fim, Nucleo},
     segredos::{self, Segredo},
+    thumbnail,
 };
 
 const AUTORIZACAO: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -149,12 +150,12 @@ async fn esperar_codigo(ouvinte: &TcpListener, estado: &str) -> Resultado<String
         };
         let codigo = ler_retorno(&String::from_utf8_lossy(&pedido[..lidos]), estado);
         let (status, texto) = match &codigo {
-            Some(Ok(_)) => ("200 OK", "Tudo certo! Pode voltar ao Editor de Pregações."),
-            Some(Err(_)) => ("200 OK", "O acesso não foi liberado. Volte ao Editor de Pregações."),
+            Some(Ok(_)) => ("200 OK", "Tudo certo! Pode voltar ao Prosa."),
+            Some(Err(_)) => ("200 OK", "O acesso não foi liberado. Volte ao Prosa."),
             None => ("404 Not Found", ""),
         };
         let pagina = format!(
-            "<!doctype html><meta charset=utf-8><title>Editor de Pregações</title>\
+            "<!doctype html><meta charset=utf-8><title>Prosa</title>\
              <p style='font:20px system-ui;text-align:center;margin-top:20vh'>{texto}"
         );
         let tamanho = pagina.len();
@@ -266,6 +267,15 @@ impl Google {
         let pedido = self.http.put(sessao).bearer_auth(&self.acesso).header(CONTENT_RANGE, faixa);
         Ok(pedido.body(pedaco).send().await?)
     }
+
+    async fn por_thumbnail(&self, video: &str, png: Vec<u8>) -> Resultado<Response> {
+        let url = format!(
+            "{}/upload/youtube/v3/thumbnails/set?uploadType=media&videoId={video}",
+            self.api
+        );
+        let pedido = self.http.post(url).bearer_auth(&self.acesso).header(CONTENT_TYPE, "image/png");
+        Ok(pedido.body(png).send().await?)
+    }
 }
 
 async fn recusa(resposta: Response) -> Erro {
@@ -273,7 +283,7 @@ async fn recusa(resposta: Response) -> Erro {
     let erro: Value = resposta.json().await.unwrap_or_default();
     let erro = &erro["error"];
     Erro::aviso(match erro["errors"][0]["reason"].as_str().unwrap_or_default() {
-        "quotaExceeded" | "rateLimitExceeded" | "uploadLimitExceeded" => {
+        "quotaExceeded" | "rateLimitExceeded" | "uploadLimitExceeded" | "uploadRateLimitExceeded" => {
             "O limite de envios do YouTube por hoje acabou. Tente de novo amanhã.".into()
         }
         "accessNotConfigured" => {
@@ -298,7 +308,7 @@ fn dados_do_video(g: &Gravacao) -> Resultado<Value> {
     }
     Ok(json!({
         "snippet": {
-            "title": nomes::titulo_completo(&g.titulo, &g.pregador)?,
+            "title": nomes::titulo_completo(&g.titulo, &g.sequencia, &g.pregador)?,
             "description": g.descricao,
             "categoryId": "22",
             "defaultLanguage": "pt-BR",
@@ -323,6 +333,8 @@ pub async fn executar(n: &Nucleo, id: i64, parar: &AtomicBool) -> Resultado<Fim>
     enviar(n, id, Google::novo()?, &permissao, parar).await
 }
 
+/// Envia o vídeo e, depois dele, a thumbnail. Se só ela falhar, tentar de novo
+/// não repete o vídeo.
 async fn enviar(
     n: &Nucleo,
     id: i64,
@@ -331,6 +343,60 @@ async fn enviar(
     parar: &AtomicBool,
 ) -> Resultado<Fim> {
     let g = n.banco.gravacao(id)?;
+    let video = match g.youtube_id.clone() {
+        Some(video) => video,
+        None => enviar_video(n, g, &mut google, permissao, parar).await?,
+    };
+    let thumbnail = enviar_thumbnail(n, id, &video, &mut google, permissao, parar).await;
+    thumbnail.map(|()| Fim::Concluida).map_err(|e| match e {
+        Erro::Cancelado => e,
+        e => Erro::aviso(format!("O vídeo está no YouTube, mas a thumbnail não. {e}")),
+    })
+}
+
+async fn enviar_thumbnail(
+    n: &Nucleo,
+    id: i64,
+    video: &str,
+    google: &mut Google,
+    permissao: &str,
+    parar: &AtomicBool,
+) -> Resultado<()> {
+    let arquivo = thumbnail::arquivo(n, id)?;
+    let png = match fs::read(&arquivo).await {
+        // Um envio que já estava na fila quando o app ainda não fazia thumbnails.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        png => png?,
+    };
+    let mut falhas = 0;
+    loop {
+        let resposta = tokio::select! {
+            resposta = google.por_thumbnail(video, png.clone()) => resposta,
+            () = esperar_parada(parar) => return Err(Erro::Cancelado),
+        };
+        match resposta {
+            Ok(r) if r.status().is_success() => break,
+            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => google.renovar(permissao).await?,
+            Ok(r) if !r.status().is_server_error() => return Err(recusa(r).await),
+            Ok(_) | Err(Erro::Rede(_)) => {}
+            Err(e) => return Err(e),
+        }
+        esperar_para_repetir(&mut falhas, parar).await?;
+    }
+    n.banco.gravar(id, "thumb_enviada", true)?;
+    let _ = fs::remove_file(arquivo).await;
+    Ok(())
+}
+
+/// Devolve o código que o vídeo ganhou no YouTube.
+async fn enviar_video(
+    n: &Nucleo,
+    g: Gravacao,
+    google: &mut Google,
+    permissao: &str,
+    parar: &AtomicBool,
+) -> Resultado<String> {
+    let id = g.id;
     let dados = dados_do_video(&g)?;
     let mut arquivo = File::open(g.arquivo_final.unwrap_or_default()).await?;
     let total = arquivo.metadata().await?.len();
@@ -363,9 +429,8 @@ async fn enviar(
                 let video: Value = r.json().await?;
                 let video = video["id"].as_str();
                 let video = video.ok_or_else(|| Erro::aviso("O YouTube não confirmou o envio."))?;
-                n.banco.gravar(id, "youtube_id", video)?;
-                n.banco.gravar(id, "envio_url", None::<String>)?;
-                return Ok(Fim::Concluida);
+                n.banco.concluir_video(id, video)?;
+                return Ok(video.to_owned());
             }
             Ok(r) if r.status() == StatusCode::PERMANENT_REDIRECT => {
                 let ate = ultimo_byte(&r).map_or(0, |ultimo| ultimo + 1);
@@ -388,16 +453,21 @@ async fn enviar(
             Ok(_) | Err(Erro::Rede(_)) => posicao = None,
             Err(e) => return Err(e),
         }
-        falhas += 1;
-        if falhas > TENTATIVAS {
-            return Err(Erro::aviso(
-                "A conexão com o YouTube caiu. Tente de novo: o envio continua de onde parou.",
-            ));
-        }
-        tokio::select! {
-            () = sleep(ESPERA * 2u32.pow(falhas - 1)) => {}
-            () = esperar_parada(parar) => return Err(Erro::Cancelado),
-        }
+        esperar_para_repetir(&mut falhas, parar).await?;
+    }
+}
+
+/// Conta mais uma falha e espera, cada vez mais. Depois de muitas, desiste.
+async fn esperar_para_repetir(falhas: &mut u32, parar: &AtomicBool) -> Resultado<()> {
+    *falhas += 1;
+    if *falhas > TENTATIVAS {
+        return Err(Erro::aviso(
+            "A conexão com o YouTube caiu. Tente de novo: o envio continua de onde parou.",
+        ));
+    }
+    tokio::select! {
+        () = sleep(ESPERA * 2u32.pow(*falhas - 1)) => Ok(()),
+        () = esperar_parada(parar) => Err(Erro::Cancelado),
     }
 }
 
@@ -416,7 +486,10 @@ fn ultimo_byte(resposta: &Response) -> Option<u64> {
 mod testes {
     use std::sync::{Arc, Mutex};
 
+    use base64::prelude::BASE64_STANDARD;
+
     use super::*;
+    use crate::limpeza;
 
     struct Pedido {
         texto: String,
@@ -525,6 +598,7 @@ mod testes {
         assert!(*recebido.lock().unwrap() == video, "o arquivo chegou diferente");
         let g = n.banco.gravacao(id).unwrap();
         assert_eq!((g.youtube_id.as_deref(), g.envio_url), (Some("abc123"), None));
+        assert_eq!((g.arquivo_final, n.banco.sobras().unwrap().len()), (None, 1));
         let pedidos = pedidos.lock().unwrap();
         let dados: Value = serde_json::from_str(&pedidos[0]).unwrap();
         assert_eq!(dados["snippet"]["title"], "Renovando as forças - Ir. Victor Ferro");
@@ -562,12 +636,58 @@ mod testes {
     }
 
     #[tokio::test]
+    async fn se_so_a_thumbnail_falhar_o_video_nao_sobe_de_novo() {
+        let (pasta, n, id, _) = pronto_para_enviar();
+        n.banco.gravar(id, "sequencia", "Distorções da Fé").unwrap();
+        let png = [&b"\x89PNG"[..], &[7; 9000]].concat();
+        thumbnail::guardar(&n, id, &format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png))).unwrap();
+
+        let pedidos = Arc::new(Mutex::new(Vec::new()));
+        // Recusa a primeira thumbnail; na segunda vez, cai e depois aceita.
+        let respostas = Arc::new(Mutex::new(vec!["200 OK", "500 Internal Server Error", "403 Forbidden"]));
+        let youtube = || {
+            let (anotados, respostas) = (pedidos.clone(), respostas.clone());
+            servidor(move |p| {
+                let caminho = p.texto.split(' ').nth(1).unwrap().to_owned();
+                anotados.lock().unwrap().push((caminho.clone(), p.cabecalho("content-type").to_owned(), p.corpo.clone()));
+                if caminho.contains("/thumbnails/set") {
+                    let status = respostas.lock().unwrap().pop().unwrap();
+                    return resposta(status, "", r#"{"error":{"message":"sem permissão"}}"#);
+                }
+                if caminho == "/sessao" { resposta("200 OK", "", r#"{"id":"abc123"}"#) } else { sessao(&p) }
+            })
+        };
+        let parar = AtomicBool::new(false);
+        let erro = enviar(&n, id, youtube().await, "", &parar).await.err().unwrap().to_string();
+        assert!(erro.contains("thumbnail não") && erro.contains("sem permissão"), "{erro}");
+        let g = n.banco.gravacao(id).unwrap();
+        assert_eq!((g.youtube_id.as_deref(), g.thumb_enviada), (Some("abc123"), false));
+        // O vídeo já chegou: a thumbnail que falta não o segura no computador.
+        limpeza::apagar_sobras(&n).unwrap();
+        assert!(!pasta.path().join("final.mp4").exists());
+
+        enviar(&n, id, youtube().await, "", &parar).await.unwrap();
+        assert!(n.banco.gravacao(id).unwrap().thumb_enviada);
+        assert!(!thumbnail::arquivo(&n, id).unwrap().exists());
+
+        let pedidos = pedidos.lock().unwrap();
+        let caminhos: Vec<_> = pedidos.iter().map(|(caminho, ..)| caminho.as_str()).collect();
+        let da_thumbnail = "/upload/youtube/v3/thumbnails/set?uploadType=media&videoId=abc123";
+        assert_eq!(caminhos[1..], ["/sessao", da_thumbnail, da_thumbnail, da_thumbnail]);
+        assert!(pedidos[2..].iter().all(|(_, tipo, corpo)| tipo == "image/png" && *corpo == png));
+        let dados: Value = serde_json::from_slice(&pedidos[0].2).unwrap();
+        assert_eq!(dados["snippet"]["title"], "Renovando as forças - Distorções da Fé - Ir. Victor Ferro");
+    }
+
+    #[tokio::test]
     async fn desiste_com_aviso_e_guarda_a_sessao() {
         let (_pasta, n, id, _) = pronto_para_enviar();
         let google = servidor(|p| if p.texto.starts_with("POST") { sessao(&p) } else { None }).await;
         let erro = enviar(&n, id, google, "", &AtomicBool::new(false)).await.err().unwrap();
         assert!(erro.to_string().contains("continua de onde parou"), "{erro}");
-        assert!(n.banco.gravacao(id).unwrap().envio_url.is_some());
+        let g = n.banco.gravacao(id).unwrap();
+        assert!(g.envio_url.is_some() && g.arquivo_final.is_some());
+        assert!(n.banco.sobras().unwrap().is_empty(), "sem o envio, o vídeo fica");
 
         n.banco.gravar(id, "envio_url", None::<String>).unwrap();
         let cota = r#"{"error":{"message":"m","errors":[{"reason":"quotaExceeded"}]}}"#;

@@ -36,8 +36,9 @@ devolva null no número da linha.";
 
 const FORMATO_TITULO: &str = "\
 Você recebe a transcrição automática da mensagem, com erros de reconhecimento. Devolva três \
-títulos diferentes entre si, do melhor para o pior, sem passar do limite de caracteres pedido. \
-Não inclua o nome do pregador, a data nem o culto: o aplicativo acrescenta o pregador depois.";
+títulos diferentes entre si, sem passar do limite de caracteres pedido. O primeiro é o que o \
+aplicativo adota enquanto ninguém escolhe outro. Não inclua o nome da sequência, o do pregador, a \
+data nem o culto: o aplicativo acrescenta a sequência e o pregador depois do título.";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,8 +153,12 @@ async fn sugerir_titulos(n: &Nucleo, id: i64, cliente: &Client) -> Resultado<()>
         "" => "Ir. Guilherme Santos",
         pregador => pregador,
     };
-    let limite = nomes::espaco_do_titulo(pregador);
+    let sequencia = gravacao.sequencia.trim();
+    let limite = nomes::espaco_do_titulo(sequencia, pregador);
     let mut pergunta = format!("Cada título pode ter até {limite} caracteres.\n");
+    if !sequencia.is_empty() {
+        let _ = writeln!(pergunta, "A mensagem faz parte da sequência \"{sequencia}\".");
+    }
     if !gravacao.opcoes.is_empty() {
         let _ = writeln!(pergunta, "Já sugeridos, não repita: {}", gravacao.opcoes.join("; "));
     }
@@ -316,13 +321,18 @@ mod testes {
         let pedido = http.last_request().json()["messages"][0]["content"].to_string();
         assert!(pedido.contains("até 77 caracteres") && pedido.contains("forças de Deus"));
         assert!(!pedido.contains("Bom dia") && !pedido.contains("ficar em pé"), "{pedido}");
+        assert!(!pedido.contains("sequência"), "{pedido}");
 
         // Outra rodada não troca o título que a pessoa já escreveu.
         n.banco.gravar(id, "titulo", "Meu título").unwrap();
+        n.banco.gravar(id, "sequencia", "Carta aos Filipenses ").unwrap();
         resposta(&http, json!({"titulos": ["Outro"]}));
         sugerir_titulos(&n, id, &cliente(&http)).await.unwrap();
         let g = n.banco.gravacao(id).unwrap();
         assert_eq!((g.titulo.as_str(), g.opcoes.len()), ("Meu título", 3));
+        let pedido = http.last_request().json()["messages"][0]["content"].to_string();
+        assert!(pedido.contains("até 54 caracteres"), "{pedido}");
+        assert!(pedido.contains(r#"da sequência \"Carta aos Filipenses\"."#), "{pedido}");
     }
 
     #[tokio::test]

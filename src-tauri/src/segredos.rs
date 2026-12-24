@@ -4,6 +4,10 @@ use keyring::{Entry, Error};
 
 use crate::erro::Resultado;
 
+/// As chaves foram guardadas com este nome, de antes de o app se chamar Prosa.
+/// Se ele mudar, o app abre sem nenhuma delas.
+const SERVICO: &str = "Editor de Pregações";
+
 #[derive(Clone, Copy)]
 pub enum Segredo {
     /// Chave da API do Claude.
@@ -20,7 +24,7 @@ fn entrada(segredo: Segredo) -> Resultado<Entry> {
         Segredo::Google => "google",
         Segredo::Youtube => "youtube",
     };
-    Ok(Entry::new("Editor de Pregações", nome)?)
+    Ok(Entry::new(SERVICO, nome)?)
 }
 
 pub fn ler(segredo: Segredo) -> Resultado<Option<String>> {

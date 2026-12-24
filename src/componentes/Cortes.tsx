@@ -93,7 +93,7 @@ export function Cortes(props: Props) {
       <div className="linha aprovar">
         <span className="dica">
           {pronta
-            ? `A mensagem fica com ${duracao(Math.max(0, g.fim! - g.inicio!))}, mais as vinhetas.`
+            ? `A mensagem fica com ${duracao(Math.max(0, g.fim! - g.inicio!))}, mais as vinhetas. Com o vídeo pronto, a gravação bruta é apagada.`
             : "Escolha o início e o fim da mensagem."}
         </span>
         <button

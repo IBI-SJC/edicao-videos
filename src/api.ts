@@ -3,8 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 export type Tipo = "transcricao" | "render" | "envio";
 export type Pedido = "cortes" | "titulo";
 export type Ponta = "inicio" | "fim";
-export type Campo = "culto" | "pregador" | "titulo" | "descricao";
+export type Campo = "culto" | "pregador" | "titulo" | "sequencia" | "textoThumb" | "descricao";
 export type Cadastro = "pregadores" | "visitantes";
+/** O degradê da thumbnail, da esquerda para a direita: "#rrggbb". */
+export type Cores = [string, string];
 
 export interface Tarefa {
   tipo: Tipo;
@@ -35,11 +37,21 @@ export interface Gravacao {
   fim: number | null;
   titulo: string;
   opcoes: string[];
+  /** Nome da sequência de mensagens; vazio quando ela é avulsa. */
+  sequencia: string;
+  /** Vazio usa o próprio título. */
+  textoThumb: string;
   descricao: string;
   arquivoFinal: string | null;
   publicarEm: string | null;
   youtubeId: string | null;
+  /** O vídeo que está no YouTube já recebeu uma thumbnail deste aplicativo. */
+  thumbEnviada: boolean;
   tarefas: Tarefa[];
+  /** A gravação bruta está na pasta e ainda pode ser usada. */
+  bruto: boolean;
+  /** Vídeos que já deviam ter sido apagados, mas estão abertos em outro programa. */
+  presos: string[];
   gravando: boolean;
   pensando: Pedido[];
 }
@@ -54,6 +66,8 @@ export interface Pessoa {
   id: number | null;
   titulo: "Ir" | "Pr";
   nome: string;
+  /** `null` usa as cores dos visitantes. */
+  cores: Cores | null;
 }
 
 export interface Config {
@@ -65,7 +79,7 @@ export interface Config {
   modeloIa: string;
   promptCortes: string | null;
   promptTitulo: string | null;
-  descricaoPadrao: string;
+  coresVisitantes: Cores;
   canal: string | null;
 }
 
@@ -94,14 +108,19 @@ export const api = {
     invoke<number>("cortar_na_frase", { id, ponta, frase }),
   moverCorte: (id: number, ponta: Ponta, tempo: number) =>
     invoke<number>("mover_corte", { id, ponta, tempo }),
+  /** Devolve a descrição quando ela muda junto com o culto. */
   preencher: (id: number, campo: Campo, valor: string) =>
-    invoke<void>("preencher", { id, campo, valor }),
+    invoke<string | null>("preencher", { id, campo, valor }),
   transcrever: (id: number) => invoke<void>("transcrever", { id }),
   sugerir: (id: number, pedido: Pedido) => invoke<void>("sugerir", { id, pedido }),
   renderizar: (id: number) => invoke<void>("renderizar", { id }),
-  enviar: (id: number, publicarEm: string | null) => invoke<void>("enviar", { id, publicarEm }),
+  /** A imagem é a thumbnail, em PNG, como endereço `data:`. */
+  enviar: (id: number, publicarEm: string | null, imagem: string) =>
+    invoke<void>("enviar", { id, publicarEm, imagem }),
+  enviarThumbnail: (id: number, imagem: string) => invoke<void>("enviar_thumbnail", { id, imagem }),
+  salvarThumbnail: (id: number, imagem: string) => invoke<void>("salvar_thumbnail", { id, imagem }),
   cancelar: (id: number, tipo: Tipo) => invoke<void>("cancelar", { id, tipo }),
-  apagarFinal: (id: number) => invoke<void>("apagar_final", { id }),
+  apagarVideos: (id: number) => invoke<void>("apagar_videos", { id }),
   mostrarFinal: (id: number) => invoke<void>("mostrar_final", { id }),
   abrirNoStudio: (id: number) => invoke<void>("abrir_no_studio", { id }),
   abrirEndereco: (url: string) => invoke<void>("abrir_endereco", { url }),

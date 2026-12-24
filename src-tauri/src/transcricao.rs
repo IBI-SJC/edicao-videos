@@ -16,6 +16,7 @@ use crate::{
     ffmpeg::Ferramentas,
     ia,
     nucleo::{Fim, Nucleo},
+    sistema,
     volume::{AMOSTRAS_POR_SEGUNDO, Pausa, Volume},
 };
 
@@ -23,8 +24,8 @@ const MODELO: &str = "ggml-large-v3-turbo-q5_0.bin";
 const PARTE: f64 = 300.0;
 
 pub fn executar(n: &Arc<Nucleo>, id: i64, parar: &AtomicBool) -> Resultado<Fim> {
-    let audio = n.pasta_de("audio")?.join(format!("{id}.pcm"));
-    let volume = preparar(n, id, &audio, parar)?;
+    let audio = guardar_audio(n, id, parar)?;
+    let volume = preparar(n, id, &audio)?;
 
     while let Some(parte) = n.banco.proxima_parte(id)? {
         // Entre uma parte e outra, dá a vez a quem espera um vídeo pronto.
@@ -37,29 +38,46 @@ pub fn executar(n: &Arc<Nucleo>, id: i64, parar: &AtomicBool) -> Resultado<Fim> 
         trechos.retain(|t| volume.tem_fala(t.inicio, t.fim));
         n.banco.concluir_parte(id, parte.ordem, &trechos)?;
         // As pontas são transcritas primeiro; com elas já dá para cortar.
-        if n.banco.proxima_parte(id)?.is_some_and(|p| p.ordem == 2) {
+        let pontas = n.banco.proxima_parte(id)?.is_some_and(|p| p.ordem == 2);
+        if pontas && !n.banco.gravacao(id)?.renderizada() {
             ia::pedir(n, id, ia::Pedido::Cortes);
         }
         n.mudou();
     }
 
     n.banco.gravar(id, "transcrita", true)?;
+    // Sem o vídeo, o som é a única cópia da fala: ele só sai com o texto no disco.
+    n.banco.juntar()?;
     fs::remove_file(audio)?;
     let g = n.banco.gravacao(id)?;
-    if g.sugestao.is_none() || g.inicio.is_none() || g.fim.is_none() {
+    let sem_corte = g.sugestao.is_none() || g.inicio.is_none() || g.fim.is_none();
+    if sem_corte && !g.renderizada() {
         ia::pedir(n, id, ia::Pedido::Cortes);
     }
-    ia::pedir(n, id, ia::Pedido::Titulo);
+    if g.youtube_id.is_none() {
+        ia::pedir(n, id, ia::Pedido::Titulo);
+    }
     Ok(Fim::Concluida)
 }
 
-pub fn arquivo_de_volume(n: &Nucleo, id: i64) -> Resultado<PathBuf> {
-    Ok(n.pasta_de("volume")?.join(format!("{id}.bin")))
+/// Onde o som espera até a transcrição terminar.
+fn arquivo_de_audio(n: &Nucleo, id: i64) -> Resultado<PathBuf> {
+    Ok(n.pasta_de("audio")?.join(format!("{id}.pcm")))
 }
 
-/// Extrai o áudio, mede o volume e planeja as partes, se ainda não foi feito.
-fn preparar(n: &Nucleo, id: i64, audio: &Path, parar: &AtomicBool) -> Resultado<Volume> {
-    let medido = arquivo_de_volume(n, id)?;
+/// Para transcrever basta o som guardado ou, na falta dele, a gravação bruta.
+pub fn conferir_som(n: &Nucleo, id: i64) -> Resultado<()> {
+    if arquivo_de_audio(n, id)?.exists() || Path::new(&n.banco.gravacao(id)?.arquivo).exists() {
+        return Ok(());
+    }
+    Err(Erro::aviso("A gravação bruta não está mais no computador, nem o som dela."))
+}
+
+/// Tira o som da gravação, se ainda não foi tirado. Com ele guardado, dá para
+/// transcrever mesmo depois que o vídeo sai do computador.
+pub fn guardar_audio(n: &Nucleo, id: i64, parar: &AtomicBool) -> Resultado<PathBuf> {
+    conferir_som(n, id)?;
+    let audio = arquivo_de_audio(n, id)?;
     if !audio.exists() {
         let parcial = audio.with_extension("parcial");
         // Com `async`, o som segue o relógio do vídeo, e os tempos do texto
@@ -70,8 +88,19 @@ fn preparar(n: &Nucleo, id: i64, audio: &Path, parar: &AtomicBool) -> Resultado<
             "-ar", AMOSTRAS_POR_SEGUNDO.to_string(), "-f", "s16le", &parcial,
         ];
         n.ferramentas.ffmpeg(args, parar, |_| {})?;
-        fs::rename(parcial, audio)?;
+        sistema::garantir_no_disco(&parcial)?;
+        fs::rename(parcial, &audio)?;
     }
+    Ok(audio)
+}
+
+pub fn arquivo_de_volume(n: &Nucleo, id: i64) -> Resultado<PathBuf> {
+    Ok(n.pasta_de("volume")?.join(format!("{id}.bin")))
+}
+
+/// Mede o volume e planeja as partes, se ainda não foi feito.
+fn preparar(n: &Nucleo, id: i64, audio: &Path) -> Resultado<Volume> {
+    let medido = arquivo_de_volume(n, id)?;
     if !medido.exists() {
         fs::write(&medido, Volume::medir(File::open(audio)?)?.niveis)?;
         n.mudou();
@@ -177,7 +206,7 @@ pub fn fim_em(volume: &Volume, trechos: &[Trecho], i: usize) -> f64 {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::volume::testes::com_fala;
+    use crate::{ffmpeg::testes::criar_video, volume::testes::com_fala};
 
     fn trecho(inicio: f64, fim: f64) -> Trecho {
         Trecho { inicio, fim, texto: "x".into() }
@@ -208,8 +237,30 @@ mod testes {
         let parar = AtomicBool::new(false);
         n.ferramentas.ffmpeg(args, &parar, |_| {}).unwrap();
         let id = n.banco.registrar(&video.to_string_lossy(), 1, "2026-09-27T10:38:28", "").unwrap();
-        let volume = preparar(&n, id, &pasta.path().join("a.pcm"), &parar).unwrap();
+        let audio = guardar_audio(&n, id, &parar).unwrap();
+        let volume = preparar(&n, id, &audio).unwrap();
         assert!(!volume.tem_fala(0.0, 1.4) && volume.tem_fala(1.6, 1.8));
+    }
+
+    #[test]
+    fn som_guardado_basta_depois_que_o_video_sai() {
+        let pasta = tempfile::tempdir().unwrap();
+        let n = Nucleo::de_teste(pasta.path());
+        let video = pasta.path().join("2026-09-27 10-38-28.mkv");
+        criar_video(&video, 12.0, "320x180");
+        let id = n.banco.registrar(&video.to_string_lossy(), 1, "2026-09-27T10:38:28", "").unwrap();
+        let parar = AtomicBool::new(false);
+        let audio = guardar_audio(&n, id, &parar).unwrap();
+        fs::remove_file(&video).unwrap();
+
+        conferir_som(&n, id).unwrap();
+        assert_eq!(guardar_audio(&n, id, &parar).unwrap(), audio);
+        assert!((preparar(&n, id, &audio).unwrap().duracao() - 12.0).abs() < 0.1);
+        assert!(n.banco.proxima_parte(id).unwrap().is_some());
+
+        fs::remove_file(audio).unwrap();
+        let erro = guardar_audio(&n, id, &parar).unwrap_err().to_string();
+        assert!(erro.contains("nem o som dela"), "{erro}");
     }
 
     #[test]

@@ -20,12 +20,17 @@ export const porcento = (valor: number) => `${Math.floor(valor * 100)}%`;
 /** O selo da lista: o que falta fazer, ou o que o app está fazendo agora. */
 export function selo(g: Gravacao, agora = new Date()): Selo | null {
   if (g.gravando) return { texto: "Gravando", cor: "neutra" };
-  if (g.tarefas.some((t) => t.estado === "falhou")) return { texto: "Falhou", cor: "erro" };
+  const falhas = g.tarefas.filter((t) => t.estado === "falhou");
+  // Com o vídeo já no YouTube, o que falhou no envio foi só a thumbnail.
+  if (falhas.some((t) => t.tipo !== "envio" || !g.youtubeId)) return { texto: "Falhou", cor: "erro" };
+  if (falhas.length > 0) return { texto: "Falta a thumbnail", cor: "atencao" };
 
   const revisar = g.inicio !== null || g.fim !== null || g.transcrita;
   // Com os cortes sugeridos já dá para trabalhar, mesmo que falte transcrever o meio.
   const ativa = g.tarefas.find((t) => t.tipo !== "transcricao" || !revisar);
   if (ativa?.estado === "rodando") {
+    // O envio só continua depois do vídeo para mandar a thumbnail.
+    if (ativa.tipo === "envio" && g.youtubeId) return { texto: "Enviando thumbnail", cor: "andamento" };
     return { texto: `${FAZENDO[ativa.tipo]} ${porcento(ativa.progresso)}`, cor: "andamento" };
   }
   if (ativa) return { texto: "Na fila", cor: "andamento" };
@@ -36,6 +41,7 @@ export function selo(g: Gravacao, agora = new Date()): Selo | null {
     return { texto: agendada ? "Agendada" : "Publicada", cor: "pronta" };
   }
   if (g.arquivoFinal) return { texto: "Pronta para enviar", cor: "atencao" };
+  if (!g.bruto) return g.transcrita ? { texto: "Só a transcrição", cor: "neutra" } : null;
   if (revisar) return { texto: "Revisar cortes", cor: "atencao" };
   if (agora.getTime() - new Date(g.gravadaEm).getTime() < SEMANA) {
     return { texto: "Nova", cor: "neutra" };

@@ -15,6 +15,7 @@ use tauri::async_runtime::block_on;
 use crate::{
     banco::{Tarefa, Tipo},
     erro::{Erro, Resultado},
+    limpeza,
     nucleo::{Fim, Nucleo},
     render, sistema, transcricao, youtube,
 };
@@ -114,9 +115,37 @@ fn executar(n: &Arc<Nucleo>, t: &Tarefa, parar: &AtomicBool) {
     sistema::manter_acordado(false);
 
     let _ = match resultado {
-        Ok(Fim::Concluida) | Err(Erro::Cancelado) => n.banco.apagar_tarefa(t.id),
+        Ok(Fim::Concluida) | Err(Erro::Cancelado) => n.banco.apagar_tarefa(t),
         Ok(Fim::CedeuAVez) => n.banco.devolver_tarefa(t.id),
         Err(e) => n.banco.falhar_tarefa(t.id, &e.to_string()),
     };
+    // O que não sair agora sai depois: a lista tenta de novo a cada busca.
+    let _ = limpeza::apagar_sobras(n);
     n.mudou();
+}
+
+#[cfg(test)]
+mod testes {
+    use std::fs;
+
+    use super::*;
+    use crate::render::testes::pronta_para_renderizar;
+
+    #[test]
+    fn renderizar_tira_o_bruto_da_pasta_e_guarda_o_som_para_transcrever() {
+        let pasta = tempfile::tempdir().unwrap();
+        let (n, id) = pronta_para_renderizar(pasta.path());
+        n.banco.enfileirar(id, Tipo::Render).unwrap();
+        let tarefa = n.banco.pegar_tarefa(&[Tipo::Render]).unwrap().unwrap();
+        executar(&n, &tarefa, &AtomicBool::new(false));
+
+        let g = n.banco.gravacao(id).unwrap();
+        assert!(!fs::exists(&g.arquivo).unwrap() && fs::exists(g.arquivo_final.unwrap()).unwrap());
+        // Ninguém pediu a transcrição, mas sem o vídeo é agora ou nunca.
+        let tarefas: Vec<_> = g.tarefas.iter().map(|t| (t.tipo, t.estado.as_str())).collect();
+        assert_eq!(tarefas, [(Tipo::Transcricao, "fila")]);
+        transcricao::conferir_som(&n, id).unwrap();
+        // As vinhetas servem para os próximos.
+        assert!(pasta.path().join("abertura.mp4").exists());
+    }
 }

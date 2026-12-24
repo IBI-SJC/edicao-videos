@@ -10,6 +10,7 @@ interface Props {
 }
 
 const NOVO = "novo";
+export const VAZIA: Pessoa = { id: null, titulo: "Ir", nome: "", cores: null };
 export const comTitulo = (p: Pessoa) => `${p.titulo}. ${p.nome}`;
 export const emOrdem = (pessoas: Pessoa[]) =>
   pessoas.toSorted((a, b) => comTitulo(a).localeCompare(comTitulo(b), "pt-BR"));
@@ -17,7 +18,7 @@ export const emOrdem = (pessoas: Pessoa[]) =>
 export function Pregador({ valor, ajustes, recarregarAjustes, escolher }: Props) {
   const tentar = useTentar();
   const janela = useRef<HTMLDialogElement>(null);
-  const [novo, setNovo] = useState<Pessoa>({ id: null, titulo: "Ir", nome: "" });
+  const [novo, setNovo] = useState(VAZIA);
   const grupos: [string, string[]][] = [
     ["Irmãos e pastores", emOrdem(ajustes.pregadores).map(comTitulo)],
     ["Visitantes", emOrdem(ajustes.visitantes).map(comTitulo)],
@@ -41,7 +42,7 @@ export function Pregador({ valor, ajustes, recarregarAjustes, escolher }: Props)
           value={valor}
           onChange={(e) => {
             if (e.target.value !== NOVO) return void escolher(e.target.value);
-            setNovo({ id: null, titulo: "Ir", nome: "" });
+            setNovo(VAZIA);
             janela.current?.showModal();
           }}
         >

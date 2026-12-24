@@ -13,12 +13,12 @@ use chrono::NaiveDateTime;
 
 use crate::{
     argumentos,
-    banco::{Config, Gravacao, Tipo},
+    banco::{Banco, Config, Gravacao, Tipo},
     erro::{Erro, Resultado},
     ffmpeg::{Ferramentas, Midia},
     nomes,
     nucleo::{Fim, Nucleo},
-    sistema,
+    sistema, transcricao,
 };
 
 /// Um trecho menor que isto só pode ser corte errado.
@@ -92,10 +92,17 @@ impl Plano {
         if g.culto.trim().is_empty() || g.pregador.is_empty() {
             return Err(Erro::aviso("Escolha o culto e o pregador: eles vão no nome do arquivo."));
         }
-        if g.tarefas.iter().any(|t| t.tipo == Tipo::Envio && t.estado != "falhou") {
+        if g.fazendo(Tipo::Envio) {
             return Err(Erro::aviso(
                 "Este vídeo está sendo enviado ao YouTube. Cancele o envio antes de renderizar de novo.",
             ));
+        }
+        if !Path::new(&g.arquivo).exists() {
+            return Err(Erro::aviso("A gravação bruta não está mais no computador."));
+        }
+        // Ela é apagada no fim, e levaria junto o que ainda falta gravar.
+        if sistema::em_gravacao(Path::new(&g.arquivo)) {
+            return Err(Erro::aviso("Esta gravação ainda está sendo feita. Espere ela terminar."));
         }
         // Todos ao mesmo tempo: a pessoa está esperando o botão responder.
         let arquivos = [&config.vinheta_abertura, &g.arquivo, &config.vinheta_fechamento];
@@ -203,9 +210,13 @@ pub fn executar(n: &Nucleo, id: i64, parar: &AtomicBool) -> Resultado<Fim> {
     let plano = Plano::novo(&n.ferramentas, &g, &config)?;
     let pasta = PathBuf::from(&config.pasta_finais);
     fs::create_dir_all(&pasta)?;
+    if !g.transcrita {
+        // A gravação bruta sai do computador no fim. O som fica, para transcrever.
+        transcricao::guardar_audio(n, id, parar)?;
+    }
     conferir_espaco(&plano, &g, &pasta)?;
 
-    let mut destino = escolher_nome(&pasta, &g)?;
+    let mut destino = escolher_nome(&n.banco, &pasta, &g)?;
     let parcial = destino.with_extension("parcial");
     let total = plano.duracao_final();
     let args = plano.argumentos(Codificador::escolher(&n.ferramentas), &parcial);
@@ -214,27 +225,38 @@ pub fn executar(n: &Nucleo, id: i64, parar: &AtomicBool) -> Resultado<Fim> {
             n.progresso(id, Tipo::Render, (us / 1e6 / total).clamp(0.0, 1.0));
         }
     });
-    let conferido = resultado.and_then(|()| match n.ferramentas.sondar(&parcial)?.duracao {
-        Some(d) if (d - total).abs() < 1.0 => Ok(()),
-        d => Err(Erro::aviso(format!(
-            "O vídeo final saiu com {:.0} s em vez de {total:.0} s. Tente renderizar de novo.",
-            d.unwrap_or_default()
-        ))),
+    // Daqui a pouco este é o único vídeo da mensagem.
+    let conferido = resultado.and_then(|()| {
+        let pronto = n.ferramentas.sondar(&parcial)?;
+        if !pronto.tem_video || !pronto.tem_audio {
+            return Err(Erro::aviso("O vídeo final saiu sem imagem ou sem som. Tente renderizar de novo."));
+        }
+        match pronto.duracao {
+            Some(d) if (d - total).abs() < 1.0 => Ok(sistema::garantir_no_disco(&parcial)?),
+            d => Err(Erro::aviso(format!(
+                "O vídeo final saiu com {:.0} s em vez de {total:.0} s. Tente renderizar de novo.",
+                d.unwrap_or_default()
+            ))),
+        }
     });
     if let Err(e) = conferido {
         let _ = fs::remove_file(&parcial);
         return Err(e);
     }
+    let anterior = g.arquivo_final.clone();
     if fs::rename(&parcial, &destino).is_err() {
         // A versão anterior deve estar aberta em outro programa.
-        destino = escolher_nome(&pasta, &Gravacao { arquivo_final: None, ..g })?;
+        destino = escolher_nome(&n.banco, &pasta, &Gravacao { arquivo_final: None, ..g })?;
         fs::rename(&parcial, &destino)?;
     }
-    n.banco.gravar(id, "arquivo_final", destino.to_string_lossy())?;
-    // Vídeo novo, envio novo: o que já subiu era outra versão.
-    n.banco.gravar(id, "youtube_id", None::<String>)?;
-    n.banco.gravar(id, "envio_url", None::<String>)?;
+    let anterior = anterior.filter(|a| !mesmo_arquivo(Path::new(a), &destino));
+    n.banco.concluir_render(id, &destino.to_string_lossy(), anterior.as_deref())?;
     Ok(Fim::Concluida)
+}
+
+/// O mesmo arquivo pode estar escrito de dois jeitos, com maiúsculas trocadas.
+fn mesmo_arquivo(a: &Path, b: &Path) -> bool {
+    a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 fn conferir_espaco(plano: &Plano, g: &Gravacao, pasta: &Path) -> Resultado<()> {
@@ -254,30 +276,57 @@ fn conferir_espaco(plano: &Plano, g: &Gravacao, pasta: &Path) -> Resultado<()> {
 
 /// Nome no padrão da pasta. Não passa por cima do vídeo de outra gravação,
 /// mas substitui o desta, quando ela é renderizada de novo.
-fn escolher_nome(pasta: &Path, g: &Gravacao) -> Resultado<PathBuf> {
+fn escolher_nome(banco: &Banco, pasta: &Path, g: &Gravacao) -> Resultado<PathBuf> {
     let data: NaiveDateTime = g.gravada_em.parse().map_err(|_| Erro::aviso("Data inválida."))?;
     let nome = nomes::arquivo_final(data, &g.culto, &g.pregador);
     let anterior = g.arquivo_final.as_deref().map(Path::new);
     let numerados = (2..).map(|i| format!("{nome} ({i}).mp4"));
-    Ok(std::iter::once(format!("{nome}.mp4"))
-        .chain(numerados)
-        .map(|nome| pasta.join(nome))
-        .find(|c| !c.exists() || Some(c.as_path()) == anterior)
-        .expect("sempre há um número livre"))
+    for nome in std::iter::once(format!("{nome}.mp4")).chain(numerados) {
+        let caminho = pasta.join(nome);
+        let livre = !caminho.exists() && !banco.ocupado(&caminho.to_string_lossy(), g.id)?;
+        if livre || Some(caminho.as_path()) == anterior {
+            return Ok(caminho);
+        }
+    }
+    unreachable!("sempre há um número livre")
 }
 
 #[cfg(test)]
-mod testes {
-    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+pub mod testes {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, sync::Arc};
 
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     use super::*;
     use crate::{
-        banco::Banco,
         ffmpeg::testes::{criar_video, criar_video_com, ferramentas},
+        limpeza,
         volume::Volume,
     };
+
+    /// Uma gravação de 20 s com tudo escolhido, e os finais em `Youtube`.
+    pub fn pronta_para_renderizar(pasta: &Path) -> (Arc<Nucleo>, i64) {
+        let n = Nucleo::de_teste(pasta);
+        let video = |nome: &str, segundos| {
+            criar_video(&pasta.join(nome), segundos, "320x180");
+            pasta.join(nome).to_string_lossy().into_owned()
+        };
+        let config = Config {
+            pasta_gravacoes: pasta.to_string_lossy().into(),
+            pasta_finais: pasta.join("Youtube").to_string_lossy().into(),
+            vinheta_abertura: video("abertura.mp4", 3.0),
+            vinheta_fechamento: video("fechamento.mp4", 4.0),
+            ..Config::default()
+        };
+        n.banco.salvar_config(&config).unwrap();
+        let bruto = video("2026-09-27 10-38-28.mkv", 20.0);
+        let id = n.banco.registrar(&bruto, 1, "2026-09-27T10:38:28", "Matutino").unwrap();
+        n.banco.gravar(id, "pregador", "Ir. Victor Ferro").unwrap();
+        for (coluna, valor) in [("duracao", 20.0), ("inicio", 4.0), ("fim", 15.0)] {
+            n.banco.gravar(id, coluna, valor).unwrap();
+        }
+        (n, id)
+    }
 
     fn plano() -> Plano {
         Plano {
@@ -308,7 +357,9 @@ mod testes {
         let banco = Banco::de_teste();
         let id = banco.gravacao_de_teste();
         banco.gravar(id, "pregador", "Ir. Victor Ferro").unwrap();
-        let nome = |g: &Gravacao| escolher_nome(pasta.path(), g).unwrap().file_name().unwrap().to_owned();
+        let nome = |g: &Gravacao| {
+            escolher_nome(&banco, pasta.path(), g).unwrap().file_name().unwrap().to_owned()
+        };
         let mut g = banco.gravacao(id).unwrap();
         assert_eq!(nome(&g), "2026-09-27 - Matutino - Ir. Victor Ferro.mp4");
 
@@ -317,6 +368,39 @@ mod testes {
         assert_eq!(nome(&g), "2026-09-27 - Matutino - Ir. Victor Ferro (2).mp4");
         g.arquivo_final = Some(existente.to_string_lossy().into());
         assert_eq!(nome(&g), "2026-09-27 - Matutino - Ir. Victor Ferro.mp4");
+
+        // Livre na pasta, mas ainda é o nome de um vídeo que vai ser apagado.
+        banco.gravar(id, "arquivo_final", existente.to_string_lossy()).unwrap();
+        banco.concluir_video(id, "abc123").unwrap();
+        fs::remove_file(existente).unwrap();
+        let g = banco.gravacao(id).unwrap();
+        assert_eq!(nome(&g), "2026-09-27 - Matutino - Ir. Victor Ferro (2).mp4");
+    }
+
+    #[test]
+    fn so_o_video_conferido_dispensa_a_gravacao_bruta() {
+        let pasta = tempfile::tempdir().unwrap();
+        let (n, id) = pronta_para_renderizar(pasta.path());
+        let bruto = pasta.path().join("2026-09-27 10-38-28.mkv");
+        n.banco.gravar(id, "transcrita", true).unwrap();
+        let cancelar = executar(&n, id, &AtomicBool::new(true));
+        assert!(matches!(cancelar, Err(Erro::Cancelado)));
+        limpeza::apagar_sobras(&n).unwrap();
+        assert!(bruto.exists() && n.banco.gravacao(id).unwrap().arquivo_final.is_none());
+
+        // O OBS ainda grava: apagar no fim levaria o que falta.
+        let gravando = OpenOptions::new().append(true).open(&bruto).unwrap();
+        let erro = executar(&n, id, &AtomicBool::new(false)).err().unwrap().to_string();
+        assert!(erro.contains("ainda está sendo feita"), "{erro}");
+        drop(gravando);
+
+        executar(&n, id, &AtomicBool::new(false)).unwrap();
+        limpeza::apagar_sobras(&n).unwrap();
+        assert!(!bruto.exists());
+        let g = n.banco.gravacao(id).unwrap();
+        assert!(ferramentas().sondar(Path::new(&g.arquivo_final.unwrap())).unwrap().tem_audio);
+        let erro = executar(&n, id, &AtomicBool::new(false)).err().unwrap().to_string();
+        assert!(erro.contains("não está mais no computador"), "{erro}");
     }
 
     #[test]
@@ -330,6 +414,7 @@ mod testes {
         let n = Nucleo::de_teste(pasta.path());
         let gravacao = video("2026-09-27 10-38-28.mkv", 20.0, "320x240");
         let id = n.banco.registrar(&gravacao, 1, "2026-09-27T10:38:28", "Matutino").unwrap();
+        n.banco.gravar(id, "transcrita", true).unwrap();
         let mut config = Config {
             pasta_finais: pasta.path().join("Youtube").to_string_lossy().into(),
             vinheta_abertura: video("abertura.mp4", 3.0, "640x360"),
@@ -363,15 +448,22 @@ mod testes {
 
         n.banco.enfileirar(id, Tipo::Envio).unwrap();
         conferir("Cancele o envio");
-        n.banco.tirar_da_fila(id, Tipo::Envio).unwrap();
+        let envio = n.banco.pegar_tarefa(&[Tipo::Envio]).unwrap().unwrap();
+        n.banco.falhar_tarefa(envio.id, "o aviso é da versão antiga").unwrap();
 
         // Um player com o vídeo aberto não deixa trocar o arquivo.
         let assistindo = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&pronto);
         rodar().unwrap();
         let outro = n.banco.gravacao(id).unwrap().arquivo_final.unwrap();
         assert!(outro.ends_with(r"Youtube\2026-09-27 - Matutino - Ir. Victor Ferro (2).mp4"), "{outro}");
+        assert!(n.banco.gravacao(id).unwrap().tarefas.is_empty());
+        let quantos = || fs::read_dir(pasta.path().join("Youtube")).unwrap().count();
+        limpeza::apagar_sobras(&n).unwrap();
+        assert_eq!(quantos(), 2);
+        // Fechado o player, a versão antiga também sai.
         drop(assistindo.unwrap());
-        assert_eq!(fs::read_dir(pasta.path().join("Youtube")).unwrap().count(), 2);
+        limpeza::apagar_sobras(&n).unwrap();
+        assert!(quantos() == 1 && Path::new(&outro).exists());
     }
 
     #[test]

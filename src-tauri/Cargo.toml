@@ -1,12 +1,12 @@
 [package]
-name = "editor-pregacoes"
+name = "prosa"
 version = "0.1.0"
 description = "Edição das pregações: corte, vinhetas e envio ao YouTube"
 edition = "2024"
 rust-version = "1.94.1"
 
 [lib]
-name = "editor_pregacoes_lib"
+name = "prosa_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
@@ -36,6 +36,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

@@ -1,3 +1,5 @@
+import type { Gravacao } from "./api";
+
 /** 46 → "00:46"; 4096 → "1:08:16". */
 export function relogio(segundos: number): string {
   const total = Math.max(0, Math.round(segundos));
@@ -12,6 +14,10 @@ export function duracao(segundos: number): string {
   if (minutos < 60) return `${minutos} min`;
   return `${Math.floor(minutos / 60)} h ${minutos % 60} min`;
 }
+
+/** Como vai para o YouTube: "O objetivo da fé - Distorções da Fé - Ir. Gabriel Augusto". */
+export const tituloCompleto = (g: Pick<Gravacao, "titulo" | "sequencia" | "pregador">) =>
+  [g.titulo, g.sequencia, g.pregador].map((parte) => parte.trim()).filter(Boolean).join(" - ");
 
 const DIA = new Intl.DateTimeFormat("pt-BR", { weekday: "short", day: "numeric", month: "short" });
 const HORA = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" });
