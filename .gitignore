@@ -156,6 +156,9 @@ vite.config.ts.timestamp-*
 .nx/workspace-data
 .nx/migrate-runs
 
+# Transcrições, thumbnails e prévia do npm run completar
+/completar/
+
 # Tauri
 /src-tauri/target/
 /src-tauri/gen/

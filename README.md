@@ -116,6 +116,32 @@ Dá para fechar o aplicativo no meio: ao abrir de novo, ele continua de onde par
 A gravação continua na lista depois que os vídeos saem do computador. Para ler a transcrição, abra a
 gravação e clique em **Transcrição**.
 
+## Completar vídeos que já estão no canal
+
+Os vídeos editados à mão, que foram enviados sem título nem thumbnail, são completados por um script.
+Ele procura no canal os privados que ainda têm o nome do arquivo no lugar do título, como
+`2026-08-02 - Matutino - Ir. Daniel Moura`, e usa a legenda automática do YouTube como transcrição.
+Roda na pasta do código, depois de um `npm install`, no computador onde o Prosa já está configurado.
+
+1. Rode `npm run completar`. Na primeira vez, entre no navegador com a conta do canal: ler legendas e
+   trocar títulos pedem uma permissão maior que a do aplicativo. O script sugere os títulos com o
+   Claude, desenha as thumbnails e abre uma prévia. Nada muda no canal.
+2. Confira a prévia. Para mudar algo, edite `completar\videos.json` e rode o mesmo comando de novo:
+   - `titulo`: escreva outro, ou deixe vazio para receber sugestões novas. Sem legenda no YouTube não há
+     sugestão, e ele precisa ser escrito à mão;
+   - `sequencia`: o nome dela, se a mensagem for parte de uma;
+   - `pular`: o motivo de o vídeo ficar de fora, como uma data que não bate com o culto. Corrija o que
+     for preciso e apague o texto para incluir o vídeo, ou escreva algo para deixar outro de fora.
+3. Rode `npm run completar aplicar`. Cada vídeo recebe a thumbnail, o título e a descrição, e continua
+   privado. Quem tiver sido publicado ou renomeado depois da prévia não muda.
+
+A cota diária da API do YouTube dá para uns 25 vídeos. Se ela acabar, rode de novo no dia seguinte: o
+script continua de onde parou.
+
+O login do script fica no Gerenciador de Credenciais do Windows, em
+`youtube-edicao.Editor de Pregações`. Para desfazê-lo, apague só essa linha: remover o acesso pela
+conta Google desconecta também o Prosa.
+
 ## Levar para outro computador
 
 1. Instale o aplicativo.
@@ -145,7 +171,7 @@ npm run tauri dev
 
 | Comando | O que faz |
 | --- | --- |
-| `npm test` | testes da tela |
+| `npm test` | testes da tela e do script que completa os vídeos |
 | `cargo test --lib`, em `src-tauri` | testes do resto, com FFmpeg de verdade |
 | `npm run instalador` | gera o instalador em `src-tauri\target\release\bundle\nsis` |
 

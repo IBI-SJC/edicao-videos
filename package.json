@@ -9,6 +9,7 @@
     "test": "vitest run",
     "tauri": "tauri",
     "dependencias": "node scripts/baixar-dependencias.mjs",
+    "completar": "node scripts/completar.mjs",
     "instalador": "node scripts/baixar-dependencias.mjs && tauri build --config src-tauri/tauri.instalador.conf.json"
   },
   "dependencies": {
@@ -19,6 +20,8 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "@napi-rs/keyring": "^2.1.3",
     "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
