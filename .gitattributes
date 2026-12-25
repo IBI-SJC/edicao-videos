@@ -1,0 +1,2 @@
+# Os prompts padrão vão dentro do app e são comparados com o texto da tela: LF em qualquer máquina.
+src-tauri/src/prompts/*.txt text eol=lf

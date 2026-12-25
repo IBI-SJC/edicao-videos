@@ -15,8 +15,8 @@ guardadas.
 
 ## Instalar
 
-Abra o instalador `Prosa_0.1.0_x64-setup.exe`. O FFmpeg, o Whisper e o modelo de voz já vão dentro
-dele: não é preciso instalar mais nada.
+Baixe o instalador na página de [releases](https://github.com/IBI-SJC/edicao-videos/releases) e abra.
+O FFmpeg, o Whisper e o modelo de voz já vão dentro dele: não é preciso instalar mais nada.
 
 - Windows 10 ou 11, de 64 bits.
 - Uns 2 GB livres para instalar, mais o espaço dos vídeos.
@@ -177,6 +177,21 @@ npm run tauri dev
 
 A variável `PROSA_DADOS` aponta para outra pasta de dados, para testar sem mexer nos
 verdadeiros.
+
+### Publicar uma versão
+
+O GitHub gera o instalador quando recebe uma tag `v*`. As etapas estão em
+[release.yml](.github/workflows/release.yml).
+
+1. Suba a versão em `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` e `package.json`, e envie o
+   commit. Os arquivos de lock não precisam ser editados à mão.
+2. No GitHub, em **Releases**, crie um release com a tag da mesma versão, como `v0.2.0`, e escreva o
+   que mudou.
+3. Acompanhe em **Actions**. No fim, o instalador aparece nos arquivos desse release.
+
+A tag precisa ser igual à versão do `tauri.conf.json`: é por ela que o instalador acha o release. Se a
+tag chegar sem um release, ele é criado como rascunho, já com o instalador, e só aparece para os
+outros quando você publicar.
 
 ## Licenças
 

@@ -1,0 +1,30 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    runs-on: windows-latest   # o Prosa só existe para Windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm install
+      # O FFmpeg e o modelo de voz não ficam no git, mas vão dentro do instalador.
+      - run: npm run dependencias
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Sem esta configuração o instalador sai sem os dois, e o app não transcreve nem renderiza.
+          args: --config src-tauri/tauri.instalador.conf.json
+          tagName: v__VERSION__
+          releaseName: 'Prosa v__VERSION__'
+          releaseBody: 'Baixe o instalador nos assets abaixo.'
+          releaseDraft: true
+          prerelease: false
