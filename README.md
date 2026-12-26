@@ -15,7 +15,7 @@ guardadas.
 
 ## Instalar
 
-Baixe o instalador na página de [releases](https://github.com/IBI-SJC/edicao-videos/releases) e abra.
+Baixe o instalador na página de [releases](https://github.com/IBI-SJC/Prosa/releases) e abra.
 O FFmpeg, o Whisper e o modelo de voz já vão dentro dele: não é preciso instalar mais nada.
 
 - Windows 10 ou 11, de 64 bits.
